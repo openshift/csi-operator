@@ -1,4 +1,6 @@
 // Package volumecreate creates AWS CSI test volumes and infrastructure.
+wned
+nn
 package volumecreate
 
 import (
@@ -29,12 +31,7 @@ import (
 )
 
 const (
-	operatorName            = "volume-create"
-	operatorNamespace       = "openshift-cluster-csi-drivers"
 	storageClassName        = "s3files-sc"
-	storageClassLocation    = "STORAGECLASS_LOCATION"
-	manifestLocation        = "MANIFEST_LOCATION"
-	efsCSIDriverName        = "efs.csi.aws.com"
 	directReadPolicySuffix  = "-s3files-direct-read"
 	serviceBucketPolicyName = "S3FilesBucketAccess"
 	clusterTagFormat        = "kubernetes.io/cluster/%s"
@@ -58,6 +55,11 @@ var managedPolicies = map[string][]string{
 		"arn:aws:iam::aws:policy/AmazonS3FilesClientFullAccess",
 		"arn:aws:iam::aws:policy/service-role/AmazonS3FilesCSIDriverPolicy",
 	},
+}
+
+type s3NetworkInfo struct {
+    *networkInfo
+    instanceRoles []string
 }
 
 type s3FilesCreator struct {
@@ -102,7 +104,8 @@ func (c *s3FilesCreator) Create(ctx context.Context, singleZone string) error {
 	if err != nil {
 		return fmt.Errorf("list cluster nodes: %w", err)
 	}
-	vpc, cidr, subnets, instanceRoles, err := c.network(ctx, nodes, singleZone)
+//	vpc, cidr, subnets, instanceRoles, err := c.network(ctx, nodes, singleZone)
+	network, err := c.network(ctx, nodes, singleZone)
 	if err != nil {
 		return err
 	}
@@ -120,11 +123,11 @@ func (c *s3FilesCreator) Create(ctx context.Context, singleZone string) error {
 	if err != nil {
 		return err
 	}
-	groupID, err := c.createSecurityGroup(ctx, vpc, cidr)
+	groupID, err := c.createSecurityGroup(ctx, network.vpcID, network.cidrBlock)
 	if err != nil {
 		return err
 	}
-	if err := c.createMountTargets(ctx, fsID, groupID, subnets); err != nil {
+	if err := c.createMountTargets(ctx, fsID, groupID, network.subnetIDs); err != nil {
 		return err
 	}
 	// These secrets belong to the installed EFS CSI driver, not this helper.
@@ -138,7 +141,7 @@ func (c *s3FilesCreator) Create(ctx context.Context, singleZone string) error {
 	if err != nil {
 		return err
 	}
-	if err := c.grantPermissions(ctx, instanceRoles, controllerUser, nodeUser); err != nil {
+	if err := c.grantPermissions(ctx, network.instanceRoles, controllerUser, nodeUser); err != nil {
 		return err
 	}
 	if err := c.writeTestInputs(fsID); err != nil {
@@ -332,27 +335,27 @@ func (c *s3FilesCreator) accountID(ctx context.Context) (string, error) {
 // network returns the cluster VPC, its CIDR, the node subnets that need mount
 // targets and the distinct IAM roles of all node instances. Control-plane and
 // worker nodes use different instance profiles, and both mount S3 Files.
-func (c *s3FilesCreator) network(ctx context.Context, nodes *corev1.NodeList, singleZone string) (string, string, []string, []string, error) {
+func (c *s3FilesCreator) network(ctx context.Context, nodes *corev1.NodeList, singleZone string) (*s3NetworkInfo, error) {
 	network, err := discoverNetwork(ctx, c.ec2, nodes, singleZone)
 	if err != nil {
-		return "", "", nil, nil, err
+		return nil, err
 	}
 	profileNames, err := instanceProfileNames(network.reservations)
 	if err != nil {
-		return "", "", nil, nil, err
+		return nil, err
 	}
 	roleSet := sets.New[string]()
 	for _, profileName := range profileNames {
 		profile, err := c.iam.GetInstanceProfile(ctx, &iam.GetInstanceProfileInput{InstanceProfileName: aws.String(profileName)})
 		if err != nil {
-			return "", "", nil, nil, fmt.Errorf("get instance profile %s: %w", profileName, err)
+			return nil, fmt.Errorf("get instance profile %s: %w", profileName, err)
 		}
 		if len(profile.InstanceProfile.Roles) != 1 {
-			return "", "", nil, nil, fmt.Errorf("instance profile %s has no role", profileName)
+			return nil, fmt.Errorf("instance profile %s has no role", profileName)
 		}
 		roleSet.Insert(aws.ToString(profile.InstanceProfile.Roles[0].RoleName))
 	}
-	return network.vpcID, network.cidrBlock, network.subnetIDs, sets.List(roleSet), nil
+	return &s3NetworkInfo{networkInfo: network, instanceRoles: sets.List(roleSet),}, nil
 }
 
 // instanceProfileNames returns the sorted, distinct instance profile names of
@@ -806,7 +809,7 @@ func (c *s3FilesCreator) revokePermissions(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	_, _, _, instanceRoles, err := c.network(ctx, nodes, "")
+	network, err := c.network(ctx, nodes, "")
 	if err != nil {
 		return err
 	}
@@ -820,7 +823,7 @@ func (c *s3FilesCreator) revokePermissions(ctx context.Context) error {
 	}
 	// Cleanup must be idempotent: a role or user may never have received a
 	// policy, for example when a previous create run failed part way through.
-	for _, role := range instanceRoles {
+	for _, role := range network.instanceRoles {
 		for _, arn := range managedPolicies["instance"] {
 			if _, err := c.iam.DetachRolePolicy(ctx, &iam.DetachRolePolicyInput{RoleName: aws.String(role), PolicyArn: aws.String(arn)}); err != nil && !isNotFound(err) {
 				return fmt.Errorf("detach %s from role %s: %w", arn, role, err)

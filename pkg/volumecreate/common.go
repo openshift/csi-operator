@@ -28,6 +28,11 @@ import (
 const (
 	awsCredentialsNamespace = "kube-system"
 	awsCredentialsName      = "aws-creds"
+	operatorName            = "volume-create"
+        operatorNamespace       = "openshift-cluster-csi-drivers"
+        storageClassLocation    = "STORAGECLASS_LOCATION"
+        manifestLocation        = "MANIFEST_LOCATION"
+        efsCSIDriverName        = "efs.csi.aws.com"
 	// ~10 minutes in total, longest gap 1m51s
 	backoffWaitInitialDelay  = 5 * time.Second
 	backoffWaitBackoffFactor = 1.2
