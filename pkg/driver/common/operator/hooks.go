@@ -263,14 +263,21 @@ func withHyperShiftRunAsUser(c *clients.Clients) (dc.DeploymentHookFunc, []facto
 	return hook, nil
 }
 
-// withHyperShiftProxy injects management cluster proxy env vars into all containers.
+// withHyperShiftProxy injects management cluster proxy env vars into all containers and native sidecar init containers.
 func withHyperShiftProxy(c *clients.Clients) (dc.DeploymentHookFunc, []factory.Informer) {
 	hook := func(_ *opv1.OperatorSpec, deployment *appsv1.Deployment) error {
 		for _, envName := range []string{"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"} {
 			if val := os.Getenv(envName); val != "" {
-				for i := range deployment.Spec.Template.Spec.Containers {
-					c := &deployment.Spec.Template.Spec.Containers[i]
-					c.Env = append(c.Env, corev1.EnvVar{Name: envName, Value: val})
+				podSpec := &deployment.Spec.Template.Spec
+				for j, containers := range [][]corev1.Container{podSpec.Containers, podSpec.InitContainers} {
+					isContainer := j == 0 // not InitContainer
+					for i := range containers {
+						c := &containers[i]
+						// Only regular containers and native sidecar init containers (restartPolicy: Always) get the proxy env vars.
+						if isContainer || (c.RestartPolicy != nil && *c.RestartPolicy == corev1.ContainerRestartPolicyAlways) {
+							c.Env = append(c.Env, corev1.EnvVar{Name: envName, Value: val})
+						}
+					}
 				}
 			}
 		}
