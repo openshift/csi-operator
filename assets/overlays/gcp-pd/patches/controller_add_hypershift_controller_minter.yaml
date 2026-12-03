@@ -107,6 +107,7 @@ spec:
             requests:
               ephemeral-storage: 10Mi
 
+      initContainers:
         - name: token-minter
           securityContext:
             readOnlyRootFilesystem: true
@@ -126,6 +127,15 @@ spec:
               cpu: 10m
               memory: 10Mi
               ephemeral-storage: 10Mi
+          restartPolicy: Always
+          startupProbe:
+            exec:
+              command:
+              - test
+              - -f
+              - /var/run/secrets/openshift/serviceaccount/token
+            failureThreshold: 60
+            periodSeconds: 1
           terminationMessagePolicy: FallbackToLogsOnError
           volumeMounts:
           - mountPath: /var/run/secrets/openshift/serviceaccount
