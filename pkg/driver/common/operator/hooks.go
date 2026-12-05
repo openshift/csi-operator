@@ -23,6 +23,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/ptr"
 )
 
 var (
@@ -286,8 +287,13 @@ func withHyperShiftProxy(c *clients.Clients) (dc.DeploymentHookFunc, []factory.I
 	return hook, nil
 }
 
-// WithTokenMinter returns a Deployment hook that adds a token-minter sidecar container for HyperShift.
-// The token-minter creates guest cluster service account tokens for use in the management cluster.
+// WithTokenMinter returns a Deployment hook that adds a token-minter native sidecar
+// (an init container with restartPolicy: Always) for HyperShift.
+// The token-minter creates guest cluster service account tokens for use in the management
+// cluster. Running it as a native sidecar with a startup probe on the token file guarantees
+// kubelet does not start the main containers (csi-driver, csi-provisioner, ...) before the
+// token exists; as a regular sidecar the main containers could start first and crash-loop
+// (OCPBUGS-142062).
 // Note: The bound-sa-token and hosted-kubeconfig volumes are added by the HyperShift patch files,
 // so this hook only adds the container that uses them.
 // If HYPERSHIFT_IMAGE environment variable is not set, the hook does nothing (allows conditional behavior).
@@ -314,6 +320,16 @@ func WithTokenMinter(serviceAccountName string) dc.DeploymentHookFunc {
 				"--kubeconfig=/etc/hosted-kubernetes/kubeconfig",
 			},
 			ImagePullPolicy: corev1.PullIfNotPresent,
+			RestartPolicy:   ptr.To(corev1.ContainerRestartPolicyAlways),
+			StartupProbe: &corev1.Probe{
+				ProbeHandler: corev1.ProbeHandler{
+					Exec: &corev1.ExecAction{
+						Command: []string{"test", "-f", "/var/run/secrets/openshift/serviceaccount/token"},
+					},
+				},
+				FailureThreshold: 60,
+				PeriodSeconds:    1,
+			},
 			Resources: corev1.ResourceRequirements{
 				Requests: corev1.ResourceList{
 					corev1.ResourceCPU:    resource.MustParse("10m"),
@@ -333,7 +349,7 @@ func WithTokenMinter(serviceAccountName string) dc.DeploymentHookFunc {
 				},
 			},
 		}
-		deployment.Spec.Template.Spec.Containers = append(deployment.Spec.Template.Spec.Containers, tokenMinter)
+		deployment.Spec.Template.Spec.InitContainers = append(deployment.Spec.Template.Spec.InitContainers, tokenMinter)
 
 		return nil
 	}
