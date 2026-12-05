@@ -381,6 +381,16 @@ func Test_WithTokenMinter(t *testing.T) {
 			c := clients.NewFakeClients("clusters-test", cr)
 			hook := WithTokenMinter("azure-file-csi-driver-controller-sa")
 			deployment := getTestDeployment()
+			// The fixture (copied from the post-#663 aws-ebs asset) already contains a
+			// token-minter init container; drop it so the test only sees what the hook
+			// inserts.
+			initContainers := make([]corev1.Container, 0, len(deployment.Spec.Template.Spec.InitContainers))
+			for _, c := range deployment.Spec.Template.Spec.InitContainers {
+				if c.Name != "token-minter" {
+					initContainers = append(initContainers, c)
+				}
+			}
+			deployment.Spec.Template.Spec.InitContainers = initContainers
 			numContainers := len(deployment.Spec.Template.Spec.Containers)
 			numInitContainers := len(deployment.Spec.Template.Spec.InitContainers)
 
