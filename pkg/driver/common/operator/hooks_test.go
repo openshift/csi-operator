@@ -327,6 +327,11 @@ func Test_WithHyperShiftProxy(t *testing.T) {
 			c := clients.NewFakeClients("clusters-test", cr)
 			hook, _ := withHyperShiftProxy(c)
 			deployment := getTestDeployment()
+			always := corev1.ContainerRestartPolicyAlways
+			deployment.Spec.Template.Spec.InitContainers = []corev1.Container{
+				{Name: "native-sidecar", RestartPolicy: &always},
+				{Name: "regular-init"},
+			}
 
 			t.Setenv("HTTP_PROXY", "")
 			t.Setenv("HTTPS_PROXY", "")
@@ -341,7 +346,11 @@ func Test_WithHyperShiftProxy(t *testing.T) {
 				t.Fatalf("unexpected hook error: %v", err)
 			}
 
-			for _, container := range deployment.Spec.Template.Spec.Containers {
+			podSpec := deployment.Spec.Template.Spec
+			// Regular containers and native sidecar init containers must get the proxy env vars.
+			containers := append([]corev1.Container{}, podSpec.Containers...)
+			containers = append(containers, podSpec.InitContainers[0])
+			for _, container := range containers {
 				for envName, expectedValue := range tt.expectedEnvVars {
 					envVar := findEnvVar(envName, container.Env)
 					if envVar == nil {
@@ -356,6 +365,12 @@ func Test_WithHyperShiftProxy(t *testing.T) {
 						t.Errorf("container %s: expected env var %s to be absent", container.Name, envName)
 					}
 				}
+			}
+
+			// Regular init containers (no restartPolicy: Always) must not get any proxy env vars.
+			regularInit := podSpec.InitContainers[1]
+			if len(regularInit.Env) != 0 {
+				t.Errorf("init container %s: expected no env vars, got %v", regularInit.Name, regularInit.Env)
 			}
 		})
 	}

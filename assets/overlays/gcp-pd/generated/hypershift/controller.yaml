@@ -394,6 +394,8 @@ spec:
         volumeMounts:
         - mountPath: /csi
           name: socket-dir
+      hostNetwork: false
+      initContainers:
       - args:
         - --service-account-namespace=openshift-cluster-csi-drivers
         - --service-account-name=gcp-pd-csi-driver-controller-sa
@@ -411,8 +413,17 @@ spec:
             cpu: 10m
             ephemeral-storage: 10Mi
             memory: 10Mi
+        restartPolicy: Always
         securityContext:
           readOnlyRootFilesystem: true
+        startupProbe:
+          exec:
+            command:
+            - test
+            - -f
+            - /var/run/secrets/openshift/serviceaccount/token
+          failureThreshold: 60
+          periodSeconds: 1
         terminationMessagePolicy: FallbackToLogsOnError
         volumeMounts:
         - mountPath: /var/run/secrets/openshift/serviceaccount
@@ -420,7 +431,6 @@ spec:
         - mountPath: /etc/hosted-kubernetes
           name: hosted-kubeconfig
           readOnly: true
-      hostNetwork: false
       priorityClassName: hypershift-control-plane
       serviceAccount: gcp-pd-csi-driver-controller-sa
       tolerations:
