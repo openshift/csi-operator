@@ -360,3 +360,94 @@ func Test_WithHyperShiftProxy(t *testing.T) {
 		})
 	}
 }
+
+func Test_WithTokenMinter(t *testing.T) {
+	tests := []struct {
+		name            string
+		hyperShiftImage string
+		wantMinter      bool
+	}{{
+		name:            "HYPERSHIFT_IMAGE set adds a native sidecar token-minter",
+		hyperShiftImage: "quay.io/example/hypershift:test",
+		wantMinter:      true,
+	}, {
+		name:            "HYPERSHIFT_IMAGE unset is a no-op",
+		hyperShiftImage: "",
+		wantMinter:      false,
+	}}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cr := clients.GetFakeOperatorCR()
+			c := clients.NewFakeClients("clusters-test", cr)
+			hook := WithTokenMinter("azure-file-csi-driver-controller-sa")
+			deployment := getTestDeployment()
+			// The fixture (copied from the post-#663 aws-ebs asset) already contains a
+			// token-minter init container; drop it so the test only sees what the hook
+			// inserts.
+			initContainers := make([]corev1.Container, 0, len(deployment.Spec.Template.Spec.InitContainers))
+			for _, c := range deployment.Spec.Template.Spec.InitContainers {
+				if c.Name != "token-minter" {
+					initContainers = append(initContainers, c)
+				}
+			}
+			deployment.Spec.Template.Spec.InitContainers = initContainers
+			numContainers := len(deployment.Spec.Template.Spec.Containers)
+			numInitContainers := len(deployment.Spec.Template.Spec.InitContainers)
+
+			t.Setenv("HYPERSHIFT_IMAGE", tt.hyperShiftImage)
+			clients.SyncFakeInformers(t, c)
+
+			err := hook(&cr.Spec.OperatorSpec, deployment)
+			if err != nil {
+				t.Fatalf("unexpected hook error: %v", err)
+			}
+
+			podSpec := deployment.Spec.Template.Spec
+			if !tt.wantMinter {
+				if len(podSpec.Containers) != numContainers || len(podSpec.InitContainers) != numInitContainers {
+					t.Errorf("expected no changes to containers/initContainers")
+				}
+				return
+			}
+
+			if len(podSpec.Containers) != numContainers {
+				t.Errorf("expected %d containers, got %d", numContainers, len(podSpec.Containers))
+			}
+			if len(podSpec.InitContainers) != numInitContainers+1 {
+				t.Errorf("expected %d init containers, got %d", numInitContainers+1, len(podSpec.InitContainers))
+			}
+
+			var minter *corev1.Container
+			for i := range podSpec.InitContainers {
+				if podSpec.InitContainers[i].Name == "token-minter" {
+					minter = &podSpec.InitContainers[i]
+				}
+			}
+			if minter == nil {
+				t.Fatalf("token-minter not found in initContainers")
+			}
+			if minter.RestartPolicy == nil || *minter.RestartPolicy != corev1.ContainerRestartPolicyAlways {
+				t.Errorf("expected restartPolicy Always, got %v", minter.RestartPolicy)
+			}
+			if minter.Image != tt.hyperShiftImage {
+				t.Errorf("expected image %s, got %s", tt.hyperShiftImage, minter.Image)
+			}
+			probe := minter.StartupProbe
+			if probe == nil || probe.Exec == nil {
+				t.Fatalf("expected exec startup probe")
+			}
+			wantCmd := []string{"test", "-f", "/var/run/secrets/openshift/serviceaccount/token"}
+			if !reflect.DeepEqual(probe.Exec.Command, wantCmd) {
+				t.Errorf("expected startup probe command %v, got %v", wantCmd, probe.Exec.Command)
+			}
+			if probe.PeriodSeconds != 1 || probe.FailureThreshold != 60 {
+				t.Errorf("expected startup probe 60x1s, got period %d threshold %d", probe.PeriodSeconds, probe.FailureThreshold)
+			}
+			for _, container := range podSpec.Containers {
+				if container.Name == "token-minter" {
+					t.Errorf("token-minter must not be a regular container")
+				}
+			}
+		})
+	}
+}
