@@ -2,12 +2,20 @@ package volumecreate
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	"github.com/aws/aws-sdk-go-v2/service/iam"
+	corev1 "k8s.io/api/core/v1"
+	kubeclient "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 )
 
@@ -67,6 +75,128 @@ func TestNewGenericCreatorPropagatesCancellation(t *testing.T) {
 	_, err := newGenericCreator(ctx, &rest.Config{Host: server.URL}, true)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("newGenericCreator() error = %v, want context.Canceled", err)
+	}
+}
+
+func TestRoleARNFromCredentials(t *testing.T) {
+	credentials := "[default]\nrole_arn = arn:aws:iam::123456789012:role/test-role\nweb_identity_token_file = /var/run/secrets/openshift/serviceaccount/token\n"
+	arn, err := roleARNFromCredentials(credentials)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if arn != "arn:aws:iam::123456789012:role/test-role" {
+		t.Fatalf("roleARNFromCredentials() = %q", arn)
+	}
+	if _, err := roleARNFromCredentials("[default]\nweb_identity_token_file = /token\n"); err == nil || !strings.Contains(err.Error(), "role_arn") {
+		t.Fatalf("expected missing role_arn error, got %v", err)
+	}
+}
+
+func TestIdentityForSecret(t *testing.T) {
+	credentials := "[default]\nrole_arn = arn:aws:iam::123456789012:role/test-role\nweb_identity_token_file = /token\n"
+
+	t.Run("sts role", func(t *testing.T) {
+		c := &genericCreator{kube: secretKubeClient(t, map[string]map[string][]byte{"aws-efs-cloud-credentials": {"credentials": []byte(credentials)}}), iam: iam.NewFromConfig(reviewConfig(t))}
+		identity, err := c.identityForSecret(context.Background(), "aws-efs-cloud-credentials")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if identity.role != true || identity.name != "test-role" {
+			t.Fatalf("identityForSecret() = %v, want role %q", identity, "test-role")
+		}
+	})
+
+	t.Run("mint user", func(t *testing.T) {
+		cfg := reviewConfig(t, reviewResponse{operation: "GetAccessKeyLastUsed", status: 200, body: "<GetAccessKeyLastUsedResponse><GetAccessKeyLastUsedResult><UserName>test-user</UserName></GetAccessKeyLastUsedResult></GetAccessKeyLastUsedResponse>"})
+		c := &genericCreator{kube: secretKubeClient(t, map[string]map[string][]byte{"aws-efs-cloud-credentials": {"aws_access_key_id": []byte("AKIA-test")}}), iam: iam.NewFromConfig(cfg)}
+		identity, err := c.identityForSecret(context.Background(), "aws-efs-cloud-credentials")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if identity.role != false || identity.name != "test-user" {
+			t.Fatalf("identityForSecret() = %v, want user %q", identity, "test-user")
+		}
+	})
+
+	t.Run("neither key", func(t *testing.T) {
+		c := &genericCreator{kube: secretKubeClient(t, map[string]map[string][]byte{"aws-efs-cloud-credentials": {}}), iam: iam.NewFromConfig(reviewConfig(t))}
+		_, err := c.identityForSecret(context.Background(), "aws-efs-cloud-credentials")
+		if err == nil || !strings.Contains(err.Error(), "neither aws_access_key_id nor credentials") {
+			t.Fatalf("expected neither-key error, got %v", err)
+		}
+	})
+}
+
+// secretKubeClient returns a client serving the given secrets of the
+// operator namespace, keyed by secret name.
+func secretKubeClient(t *testing.T, secrets map[string]map[string][]byte) *kubeclient.Clientset {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		name := path.Base(r.URL.Path)
+		data, found := secrets[name]
+		if !found {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(&corev1.Secret{Data: data}); err != nil {
+			t.Errorf("encode secret: %v", err)
+		}
+	}))
+	t.Cleanup(server.Close)
+	client, err := kubeclient.NewForConfig(&rest.Config{Host: server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return client
+}
+
+func TestVolumeNameOf(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		input  string
+		prefix string
+		want   string
+		ok     bool
+	}{
+		{name: "default volume", input: "cluster-x-s3files", prefix: "cluster-x-s3files", want: "", ok: true},
+		{name: "named volume", input: "cluster-x-s3files-v2", prefix: "cluster-x-s3files", want: "v2", ok: true},
+		{name: "hyphenated volume", input: "cluster-x-efs-run-a", prefix: "cluster-x-efs", want: "run-a", ok: true},
+		{name: "foreign prefix", input: "cluster-y-s3files-v2", prefix: "cluster-x-s3files", want: "", ok: false},
+		{name: "prefix of another name", input: "cluster-x-s3files2", prefix: "cluster-x-s3files", want: "", ok: false},
+	} {
+		got, ok := volumeNameOf(test.input, test.prefix)
+		if got != test.want || ok != test.ok {
+			t.Errorf("%s: volumeNameOf(%q, %q) = (%q, %v), want (%q, %v)", test.name, test.input, test.prefix, got, ok, test.want, test.ok)
+		}
+	}
+}
+
+func TestInstanceProfileNamesIncludesEveryNodeRole(t *testing.T) {
+	instance := func(id, profile string) ec2types.Instance {
+		return ec2types.Instance{InstanceId: aws.String(id), IamInstanceProfile: &ec2types.IamInstanceProfile{Arn: aws.String("arn:aws:iam::123456789012:instance-profile/" + profile)}}
+	}
+	// Control-plane and worker nodes use different instance profiles. Both must
+	// be returned regardless of the order in which EC2 lists the instances.
+	reservations := []ec2types.Reservation{
+		{Instances: []ec2types.Instance{instance("i-master-0", "infra-master-profile"), instance("i-master-1", "infra-master-profile")}},
+		{Instances: []ec2types.Instance{instance("i-worker-0", "infra-worker-profile")}},
+		{Instances: []ec2types.Instance{instance("i-master-2", "infra-master-profile"), instance("i-worker-1", "infra-worker-profile")}},
+	}
+	got, err := instanceProfileNames(reservations)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"infra-master-profile", "infra-worker-profile"}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("instanceProfileNames() = %v, want %v", got, want)
+	}
+
+	reservations = append(reservations, ec2types.Reservation{Instances: []ec2types.Instance{{InstanceId: aws.String("i-no-profile")}}})
+	if _, err := instanceProfileNames(reservations); err == nil || !strings.Contains(err.Error(), "i-no-profile") {
+		t.Fatalf("expected an error naming the instance without a profile, got %v", err)
 	}
 }
 

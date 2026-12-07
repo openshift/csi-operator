@@ -13,7 +13,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
-	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/aws-sdk-go-v2/service/iam"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3files"
@@ -29,7 +28,7 @@ func TestServiceTrustPolicyIsScopedToFileSystems(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := "arn:aws:s3files:us-east-1:123456789012:file-system/*"
-	if !contains(string(policy), want) {
+	if !strings.Contains(string(policy), want) {
 		t.Fatalf("trust policy does not contain %q: %s", want, policy)
 	}
 }
@@ -39,7 +38,7 @@ func TestDirectReadPolicyIsBucketScoped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !contains(string(policy), "arn:aws:s3:::test-bucket/*") {
+	if !strings.Contains(string(policy), "arn:aws:s3:::test-bucket/*") {
 		t.Fatalf("policy is not scoped to test-bucket: %s", policy)
 	}
 }
@@ -60,34 +59,8 @@ func TestHasTag(t *testing.T) {
 	}
 }
 
-func TestInstanceProfileNamesIncludesEveryNodeRole(t *testing.T) {
-	instance := func(id, profile string) ec2types.Instance {
-		return ec2types.Instance{InstanceId: aws.String(id), IamInstanceProfile: &ec2types.IamInstanceProfile{Arn: aws.String("arn:aws:iam::123456789012:instance-profile/" + profile)}}
-	}
-	// Control-plane and worker nodes use different instance profiles. Both must
-	// be returned regardless of the order in which EC2 lists the instances.
-	reservations := []ec2types.Reservation{
-		{Instances: []ec2types.Instance{instance("i-master-0", "infra-master-profile"), instance("i-master-1", "infra-master-profile")}},
-		{Instances: []ec2types.Instance{instance("i-worker-0", "infra-worker-profile")}},
-		{Instances: []ec2types.Instance{instance("i-master-2", "infra-master-profile"), instance("i-worker-1", "infra-worker-profile")}},
-	}
-	got, err := instanceProfileNames(reservations)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := []string{"infra-master-profile", "infra-worker-profile"}
-	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
-		t.Fatalf("instanceProfileNames() = %v, want %v", got, want)
-	}
-
-	reservations = append(reservations, ec2types.Reservation{Instances: []ec2types.Instance{{InstanceId: aws.String("i-no-profile")}}})
-	if _, err := instanceProfileNames(reservations); err == nil || !contains(err.Error(), "i-no-profile") {
-		t.Fatalf("expected an error naming the instance without a profile, got %v", err)
-	}
-}
-
 func TestCleanupWorkloads(t *testing.T) {
-	className := storageClassName
+	className := s3filesStorageClassName
 	workloads := checkWorkloads(
 		[]corev1.PersistentVolume{
 			{ObjectMeta: metav1.ObjectMeta{Name: "s3files-pv"}, Spec: corev1.PersistentVolumeSpec{PersistentVolumeSource: corev1.PersistentVolumeSource{CSI: &corev1.CSIPersistentVolumeSource{Driver: efsCSIDriverName, VolumeHandle: "s3files:fs-target:/access-point"}}}},
@@ -99,6 +72,8 @@ func TestCleanupWorkloads(t *testing.T) {
 			{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "other-pvc"}},
 		},
 		[]string{"fs-target"},
+		s3filesStorageClassName,
+		s3filesPersistentVolumeUsesFileSystem,
 	)
 	want := []string{"PersistentVolume/s3files-pv", "PersistentVolumeClaim/test/s3files-pvc"}
 	if len(workloads) != len(want) {
@@ -109,19 +84,6 @@ func TestCleanupWorkloads(t *testing.T) {
 			t.Fatalf("got %v, want %v", workloads, want)
 		}
 	}
-}
-
-func contains(value, substring string) bool {
-	return len(value) >= len(substring) && stringContains(value, substring)
-}
-
-func stringContains(value, substring string) bool {
-	for i := 0; i+len(substring) <= len(value); i++ {
-		if value[i:i+len(substring)] == substring {
-			return true
-		}
-	}
-	return false
 }
 
 type reviewHTTPClient func(*http.Request) (*http.Response, error)
@@ -182,9 +144,9 @@ func TestCreateRoleLookupErrors(t *testing.T) {
 	for _, code := range []string{"AccessDenied", "Throttling"} {
 		t.Run(code, func(t *testing.T) {
 			cfg := reviewConfig(t, reviewResponse{operation: "GetRole", status: 403, body: "<ErrorResponse><Error><Code>" + code + "</Code><Message>lookup failed</Message></Error></ErrorResponse>"})
-			c := &s3FilesCreator{genericCreator: &genericCreator{region: cfg.Region}, iam: iam.NewFromConfig(cfg), role: "test-role"}
+			c := &s3FilesCreator{s3FilesInfra: &s3FilesInfra{genericCreator: &genericCreator{region: cfg.Region, infraName: "test", iam: iam.NewFromConfig(cfg)}}}
 			_, err := c.createRole(context.Background(), "123456789012")
-			if err == nil || !strings.Contains(err.Error(), "get role test-role") {
+			if err == nil || !strings.Contains(err.Error(), "get role test-s3files-role") {
 				t.Fatalf("expected lookup error, got %v", err)
 			}
 		})
@@ -232,7 +194,7 @@ func TestCreateFileSystemRetry(t *testing.T) {
 					reviewResponse{operation: "GET /file-systems/fs-test", status: 200, body: `{"status":"available"}`})
 			}
 			cfg := reviewConfig(t, responses...)
-			c := &s3FilesCreator{genericCreator: &genericCreator{infraName: "test"}, s3files: s3files.NewFromConfig(cfg), bucket: "test-bucket"}
+			c := &s3FilesCreator{s3FilesInfra: &s3FilesInfra{genericCreator: &genericCreator{infraName: "test"}, s3files: s3files.NewFromConfig(cfg)}}
 			id, err := c.createFileSystem(context.Background(), "arn:aws:iam::123456789012:role/test")
 			if transient && (err != nil || id != "fs-test") {
 				t.Fatalf("createFileSystem() = %q, %v", id, err)
@@ -241,6 +203,40 @@ func TestCreateFileSystemRetry(t *testing.T) {
 				t.Fatalf("expected permanent error, got %v", err)
 			}
 		})
+	}
+}
+
+// TestGrantPermissionsSkipped verifies that skipPermissions performs no API
+// calls at all: the review server fails on any request.
+func TestGrantPermissionsSkipped(t *testing.T) {
+	cfg := reviewConfig(t)
+	c := &s3FilesCreator{s3FilesInfra: &s3FilesInfra{genericCreator: &genericCreator{infraName: "test", iam: iam.NewFromConfig(cfg)}, skipPermissions: true}}
+	if err := c.grantPermissions(context.Background(), nil); err != nil {
+		t.Fatalf("grantPermissions() = %v, want skipped without calls", err)
+	}
+}
+
+// TestGrantPermissionsSkipsExistingGrants verifies that fully pre-granted
+// identities receive no mutation calls: the review server fails on any
+// request other than the expected list and get.
+func TestGrantPermissionsSkipsExistingGrants(t *testing.T) {
+	credentials := "[default]\nrole_arn = arn:aws:iam::123456789012:role/test-role\nweb_identity_token_file = /token\n"
+	policy, err := json.Marshal(directReadPolicy("test-s3files"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	attached := ""
+	for _, arn := range managedPolicies["controller"] {
+		attached += "<member><PolicyName>p</PolicyName><PolicyArn>" + arn + "</PolicyArn></member>"
+	}
+	cfg := reviewConfig(t,
+		reviewResponse{operation: "ListAttachedRolePolicies", status: 200, body: "<ListAttachedRolePoliciesResponse><ListAttachedRolePoliciesResult><IsTruncated>false</IsTruncated><AttachedPolicies>" + attached + "</AttachedPolicies></ListAttachedRolePoliciesResult></ListAttachedRolePoliciesResponse>"},
+		reviewResponse{operation: "GetRolePolicy", status: 200, body: "<GetRolePolicyResponse><GetRolePolicyResult><PolicyDocument>" + url.QueryEscape(string(policy)) + "</PolicyDocument></GetRolePolicyResult></GetRolePolicyResponse>"},
+	)
+	kube := secretKubeClient(t, map[string]map[string][]byte{"aws-efs-cloud-credentials": {"credentials": []byte(credentials)}})
+	c := &s3FilesCreator{s3FilesInfra: &s3FilesInfra{genericCreator: &genericCreator{infraName: "test", iam: iam.NewFromConfig(cfg), kube: kube}}}
+	if err := c.grantPermissions(context.Background(), nil); err != nil {
+		t.Fatalf("grantPermissions() = %v, want no error and no mutations", err)
 	}
 }
 
@@ -270,7 +266,7 @@ func TestSecurityGroupIngress(t *testing.T) {
 				}
 			}})
 			cfg := reviewConfig(t, responses...)
-			c := &s3FilesCreator{genericCreator: &genericCreator{ec2: ec2.NewFromConfig(cfg), infraName: "test"}, group: "test-sg"}
+			c := &s3FilesCreator{s3FilesInfra: &s3FilesInfra{genericCreator: &genericCreator{ec2: ec2.NewFromConfig(cfg), infraName: "test"}}}
 			if id, err := c.createSecurityGroup(context.Background(), "vpc-test", "10.0.0.0/16"); err != nil || id != "sg-test" {
 				t.Fatalf("createSecurityGroup() = %q, %v", id, err)
 			}
@@ -284,9 +280,9 @@ func TestDeleteBucketObjectErrors(t *testing.T) {
 		reviewResponse{operation: "GET /", status: 200, body: `<ListVersionsResult><Version><Key>locked</Key><VersionId>v1</VersionId></Version></ListVersionsResult>`},
 		reviewResponse{operation: "POST /", status: 200, body: `<DeleteResult><Error><Key>locked</Key><VersionId>v1</VersionId><Code>AccessDenied</Code><Message>Object is locked</Message></Error></DeleteResult>`},
 	)
-	c := &s3FilesCreator{s3: s3.NewFromConfig(cfg), bucket: "test-bucket"}
+	c := &s3FilesCreator{s3FilesInfra: &s3FilesInfra{genericCreator: &genericCreator{infraName: "test"}, s3: s3.NewFromConfig(cfg)}}
 	err := c.deleteBucket(context.Background())
-	for _, want := range []string{"test-bucket", "locked", "v1", "AccessDenied", "Object is locked"} {
+	for _, want := range []string{"test-s3files", "locked", "v1", "AccessDenied", "Object is locked"} {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("expected error containing %q, got %v", want, err)
 		}

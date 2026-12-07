@@ -2,108 +2,211 @@ package volumecreate
 
 import (
 	"context"
-	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	awsefs "github.com/aws/aws-sdk-go-v2/service/efs"
 	efstypes "github.com/aws/aws-sdk-go-v2/service/efs/types"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/util/wait"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/rest"
 	"k8s.io/klog/v2"
 )
 
 const (
 	efsStorageClassName  = "efs-sc"
-	efsVolumeNameFormat  = "%s-efs"
-	efsSecurityGroupName = "%s-sg"
+	efsVolumeNameFormat  = "%s-efs%s"
+	efsSecurityGroupName = "%s-sg%s"
 )
 
+// efsCreator manages the cluster's EFS test volumes. Every resource is per
+// volume; the creator holds only identity, and file systems are discovered
+// by name at run time.
 type efsCreator struct {
 	*genericCreator
-	efs       *awsefs.Client
-	vpcID     string
-	cidrBlock string
-	subnetIDs []string
-	groupID   string
-	fsID      string
+	efs        *awsefs.Client
+	volumeName string
 }
 
+// NewEFSCreator returns a Creator that manages the cluster's AWS EFS test
+// volumes. EFS keeps every resource per volume.
 func NewEFSCreator() Creator {
 	return &efsCreator{}
 }
 
-func (c *efsCreator) Init(ctx context.Context, kubeConfig *rest.Config, localCredentials bool) error {
+func (c *efsCreator) Init(ctx context.Context, kubeConfig *rest.Config, opts Options) error {
 	var err error
-	c.genericCreator, err = newGenericCreator(ctx, kubeConfig, localCredentials)
+	c.genericCreator, err = newGenericCreator(ctx, kubeConfig, opts.LocalCredentials)
 	if err != nil {
 		return err
 	}
+	c.volumeName = opts.VolumeName
 	c.efs = awsefs.NewFromConfig(c.genericCreator.awsConfig)
 	return nil
 }
 
 func (c *efsCreator) Create(ctx context.Context, singleZone string) error {
-	nodes, err := c.kube.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+	nodes, err := c.listNodes(ctx)
 	if err != nil {
-		return fmt.Errorf("list cluster nodes: %w", err)
+		return err
 	}
 	network, err := discoverNetwork(ctx, c.ec2, nodes, singleZone)
 	if err != nil {
 		return err
 	}
-	c.vpcID, c.cidrBlock, c.subnetIDs = network.vpcID, network.cidrBlock, network.subnetIDs
-	if c.groupID, err = c.createSecurityGroup(ctx); err != nil {
+	c.logf("creating security group %q", c.securityGroupName())
+	groupID, err := c.createSecurityGroup(ctx, network.vpcID, network.cidrBlock)
+	if err != nil {
 		return err
 	}
-	if err := c.addFirewallRule(ctx); err != nil {
+	c.logf("creating file system %q", c.fileSystemName())
+	fsID, err := c.createFileSystem(ctx, singleZone)
+	if err != nil {
 		return err
 	}
-	if c.fsID, err = c.createFileSystem(ctx, singleZone); err != nil {
+	c.logf("creating mount targets in %d subnets", len(network.subnetIDs))
+	if err := c.createMountTargets(ctx, fsID, groupID, network.subnetIDs); err != nil {
 		return err
 	}
-	if err := c.createMountTargets(ctx); err != nil {
+	if err := c.waitForMountTargets(ctx, fsID); err != nil {
 		return err
 	}
-	if err := c.waitForMountTargets(ctx); err != nil {
-		return fmt.Errorf("waiting for mount targets to be available failed: %w", err)
-	}
-	klog.Infof("successfully created file system %s", c.fsID)
+	c.logf("successfully created file system %q", fsID)
 
-	if err := c.writeTestInputs(singleZone); err != nil {
+	c.logf("writing StorageClass and test manifest")
+	if err := c.writeStorageClassAndManifest(fsID, singleZone); err != nil {
 		return err
 	}
 	return nil
 }
 
-func (c *efsCreator) createSecurityGroup(ctx context.Context) (string, error) {
-	name := fmt.Sprintf(efsSecurityGroupName, c.infraName)
-	groupID, err := createTaggedSecurityGroup(ctx, c.ec2, name, "for testing efs driver", c.vpcID, c.clusterTag())
+// Delete removes this volume's EFS resources after checking for workloads
+// unless forced. Every EFS resource is per volume, so no shared-resource
+// accounting is needed.
+func (c *efsCreator) Delete(ctx context.Context, force bool) error {
+	fsIDs, err := c.listFileSystemIDs(ctx)
 	if err != nil {
-		return "", fmt.Errorf("error creating security group: %w", err)
+		return err
 	}
-	return groupID, nil
+	if !force {
+		if err := c.ensureNoWorkloads(ctx, "EFS", fsIDs, c.storageClassName(), efsPersistentVolumeUsesFileSystem); err != nil {
+			return err
+		}
+	}
+	c.logf("deleting %d file system(s) for volume %q", len(fsIDs), volumeLabel(c.volumeName))
+	for _, fsID := range fsIDs {
+		if err := c.deleteFileSystem(ctx, fsID); err != nil {
+			return err
+		}
+	}
+	c.logf("deleting security group %q", c.securityGroupName())
+	return c.deleteSecurityGroup(ctx)
 }
 
-func (c *efsCreator) addFirewallRule(ctx context.Context) error {
-	result, err := c.ec2.AuthorizeSecurityGroupIngress(ctx, &ec2.AuthorizeSecurityGroupIngressInput{
-		CidrIp: aws.String(c.cidrBlock), GroupId: aws.String(c.groupID), IpProtocol: aws.String("tcp"), FromPort: aws.Int32(2049), ToPort: aws.Int32(2049),
-	})
+// List reports the volumes that exist in this cluster.
+func (c *efsCreator) List(ctx context.Context) error {
+	fileSystems, err := c.listOwnedFileSystems(ctx, "")
 	if err != nil {
-		return fmt.Errorf("error creating firewall rule: %w", err)
+		return err
 	}
-	if !aws.ToBool(result.Return) {
-		return fmt.Errorf("error adding firewall rule")
+	entries := make([]volumeEntry, 0, len(fileSystems))
+	for _, fs := range fileSystems {
+		label, ok := volumeNameOf(aws.ToString(fs.Name), c.infraName+"-efs")
+		if !ok {
+			continue
+		}
+		entries = append(entries, volumeEntry{label: label, id: aws.ToString(fs.FileSystemId), state: string(fs.LifeCycleState)})
 	}
+	logVolumeEntries(c.logf, entries)
 	return nil
+}
+
+func (c *efsCreator) Status(ctx context.Context) error {
+	fileSystems, err := c.listOwnedFileSystems(ctx, c.fileSystemName())
+	if err != nil {
+		return err
+	}
+	if len(fileSystems) == 0 {
+		c.logf("file systems for volume %q: absent", volumeLabel(c.volumeName))
+	}
+	fsIDs := make([]string, 0, len(fileSystems))
+	for _, fs := range fileSystems {
+		id := aws.ToString(fs.FileSystemId)
+		fsIDs = append(fsIDs, id)
+		c.logf("file system %q: status=%s", id, fs.LifeCycleState)
+		targets, err := c.efs.DescribeMountTargets(ctx, &awsefs.DescribeMountTargetsInput{FileSystemId: fs.FileSystemId})
+		if err != nil {
+			return fmt.Errorf("describe mount targets for EFS file system %s: %w", id, err)
+		}
+		if len(targets.MountTargets) == 0 {
+			c.logf("file system %q mount targets: absent", id)
+		}
+		for _, target := range targets.MountTargets {
+			c.logf("mount target %q: file-system=%q subnet=%q vpc=%q status=%s", aws.ToString(target.MountTargetId), id, aws.ToString(target.SubnetId), aws.ToString(target.VpcId), target.LifeCycleState)
+		}
+	}
+	name := c.securityGroupName()
+	groups, err := describeOwnedSecurityGroups(ctx, c.ec2, name, c.clusterTag())
+	if err != nil {
+		return fmt.Errorf("describe EFS security group %s: %w", name, err)
+	}
+	if len(groups) == 0 {
+		c.logf("security group %q: absent", name)
+	}
+	for _, group := range groups {
+		c.logf("security group %q: present (id=%q vpc=%q)", name, aws.ToString(group.GroupId), aws.ToString(group.VpcId))
+	}
+	return c.statusWorkloads(ctx, "EFS", fsIDs, c.storageClassName(), efsPersistentVolumeUsesFileSystem)
+}
+
+// fileSystemName returns the EFS file-system name of this volume.
+func (c *efsCreator) fileSystemName() string {
+	return fmt.Sprintf(efsVolumeNameFormat, c.infraName, volumeSuffix(c.volumeName))
+}
+
+// securityGroupName returns the security-group name of this volume.
+func (c *efsCreator) securityGroupName() string {
+	return fmt.Sprintf(efsSecurityGroupName, c.infraName, volumeSuffix(c.volumeName))
+}
+
+// storageClassName returns the StorageClass name of this volume.
+func (c *efsCreator) storageClassName() string {
+	return efsStorageClassName + volumeSuffix(c.volumeName)
+}
+
+func (c *efsCreator) clusterTag() string {
+	return clusterTag(c.infraName)
+}
+
+// logf logs with a prefix identifying the service.
+func (c *efsCreator) logf(format string, args ...any) {
+	klog.Infof("EFS: "+format, args...)
+}
+
+// createSecurityGroup ensures a tagged security group with NFS ingress from
+// the cluster network exists, reusing one left behind by an interrupted run.
+func (c *efsCreator) createSecurityGroup(ctx context.Context, vpc, cidr string) (string, error) {
+	return ensureNFSSecurityGroup(ctx, c.ec2, c.securityGroupName(), "for testing efs driver", vpc, cidr, c.clusterTag())
 }
 
 func (c *efsCreator) createFileSystem(ctx context.Context, singleZone string) (string, error) {
+	existing, err := c.listOwnedFileSystems(ctx, c.fileSystemName())
+	if err != nil {
+		return "", err
+	}
+	if len(existing) > 0 {
+		id := aws.ToString(existing[0].FileSystemId)
+		c.logf("reusing existing file system %q", id)
+		if err := c.waitForFileSystem(ctx, id); err != nil {
+			return id, err
+		}
+		return id, nil
+	}
 	input := &awsefs.CreateFileSystemInput{Encrypted: aws.Bool(true), PerformanceMode: efstypes.PerformanceModeGeneralPurpose, Tags: []efstypes.Tag{
-		{Key: aws.String("Name"), Value: aws.String(fmt.Sprintf(efsVolumeNameFormat, c.infraName))},
+		{Key: aws.String("Name"), Value: aws.String(c.fileSystemName())},
 		{Key: aws.String(c.clusterTag()), Value: aws.String("owned")},
 	}}
 	if singleZone != "" {
@@ -115,14 +218,27 @@ func (c *efsCreator) createFileSystem(ctx context.Context, singleZone string) (s
 	}
 	id := aws.ToString(result.FileSystemId)
 	if err := c.waitForFileSystem(ctx, id); err != nil {
-		return id, fmt.Errorf("waiting for EFS filesystem to become available failed: %w", err)
+		return id, err
 	}
 	return id, nil
 }
 
-func (c *efsCreator) createMountTargets(ctx context.Context) error {
-	for _, subnet := range c.subnetIDs {
-		if _, err := c.efs.CreateMountTarget(ctx, &awsefs.CreateMountTargetInput{FileSystemId: aws.String(c.fsID), SecurityGroups: []string{c.groupID}, SubnetId: aws.String(subnet)}); err != nil {
+func (c *efsCreator) createMountTargets(ctx context.Context, fsID, groupID string, subnets []string) error {
+	result, err := c.efs.DescribeMountTargets(ctx, &awsefs.DescribeMountTargetsInput{FileSystemId: aws.String(fsID)})
+	if err != nil {
+		return fmt.Errorf("error describing mount targets: %w", err)
+	}
+	seen := sets.New[string]()
+	for _, target := range result.MountTargets {
+		seen.Insert(aws.ToString(target.SubnetId))
+	}
+	for _, subnet := range subnets {
+		if seen.Has(subnet) {
+			c.logf("reusing mount target in subnet %q", subnet)
+			continue
+		}
+		c.logf("creating mount target in subnet %q", subnet)
+		if _, err := c.efs.CreateMountTarget(ctx, &awsefs.CreateMountTargetInput{FileSystemId: aws.String(fsID), SecurityGroups: []string{groupID}, SubnetId: aws.String(subnet)}); err != nil {
 			return fmt.Errorf("error creating mount target: %w", err)
 		}
 	}
@@ -130,7 +246,8 @@ func (c *efsCreator) createMountTargets(ctx context.Context) error {
 }
 
 func (c *efsCreator) waitForFileSystem(ctx context.Context, id string) error {
-	return wait.ExponentialBackoffWithContext(ctx, defaultBackoff(), func(ctx context.Context) (bool, error) {
+	c.logf("waiting for file system %q to become available", id)
+	return pollUntil(ctx, "waiting for EFS filesystem "+id+" to become available", func(ctx context.Context) (bool, error) {
 		result, err := c.efs.DescribeFileSystems(ctx, &awsefs.DescribeFileSystemsInput{FileSystemId: aws.String(id)})
 		if err != nil {
 			return false, err
@@ -139,14 +256,15 @@ func (c *efsCreator) waitForFileSystem(ctx context.Context, id string) error {
 	})
 }
 
-func (c *efsCreator) waitForMountTargets(ctx context.Context) error {
-	return wait.ExponentialBackoffWithContext(ctx, defaultBackoff(), func(ctx context.Context) (bool, error) {
-		result, err := c.efs.DescribeMountTargets(ctx, &awsefs.DescribeMountTargetsInput{FileSystemId: aws.String(c.fsID)})
+func (c *efsCreator) waitForMountTargets(ctx context.Context, fsID string) error {
+	c.logf("waiting for mount targets of file system %q to become available", fsID)
+	return pollUntil(ctx, "waiting for EFS mount targets of "+fsID, func(ctx context.Context) (bool, error) {
+		result, err := c.efs.DescribeMountTargets(ctx, &awsefs.DescribeMountTargetsInput{FileSystemId: aws.String(fsID)})
 		if err != nil {
 			return false, err
 		}
 		if len(result.MountTargets) == 0 {
-			return false, fmt.Errorf("no mount targets found associated with %s filesystem", c.fsID)
+			return false, fmt.Errorf("no mount targets found associated with %s filesystem", fsID)
 		}
 		for _, target := range result.MountTargets {
 			if target.LifeCycleState != efstypes.LifeCycleStateAvailable {
@@ -157,60 +275,154 @@ func (c *efsCreator) waitForMountTargets(ctx context.Context) error {
 	})
 }
 
-func (c *efsCreator) Status(ctx context.Context) error {
-	fileSystems, err := c.ownedFileSystems(ctx)
-	if err != nil {
-		return err
-	}
-	if len(fileSystems) == 0 {
-		klog.Infof("EFS file systems for cluster infrastructure %q: absent", c.infraName)
-	}
-	for _, fs := range fileSystems {
-		id := aws.ToString(fs.FileSystemId)
-		klog.Infof("EFS file system %s: status=%s", id, fs.LifeCycleState)
-		targets, err := c.efs.DescribeMountTargets(ctx, &awsefs.DescribeMountTargetsInput{FileSystemId: fs.FileSystemId})
-		if err != nil {
-			return fmt.Errorf("describe mount targets for EFS file system %s: %w", id, err)
-		}
-		if len(targets.MountTargets) == 0 {
-			klog.Infof("EFS file system %s mount targets: absent", id)
-		}
-		for _, target := range targets.MountTargets {
-			klog.Infof("EFS mount target %s: file-system=%s subnet=%s vpc=%s status=%s", aws.ToString(target.MountTargetId), id, aws.ToString(target.SubnetId), aws.ToString(target.VpcId), target.LifeCycleState)
-		}
-	}
-	name := fmt.Sprintf(efsSecurityGroupName, c.infraName)
-	groups, err := c.ec2.DescribeSecurityGroups(ctx, &ec2.DescribeSecurityGroupsInput{Filters: []ec2types.Filter{{Name: aws.String("group-name"), Values: []string{name}}, {Name: aws.String("tag:" + c.clusterTag()), Values: []string{"owned"}}}})
-	if err != nil {
-		return fmt.Errorf("describe EFS security group %s: %w", name, err)
-	}
-	if len(groups.SecurityGroups) == 0 {
-		klog.Infof("EFS security group %s: absent", name)
-	}
-	for _, group := range groups.SecurityGroups {
-		klog.Infof("EFS security group %s: present (id=%s vpc=%s)", name, aws.ToString(group.GroupId), aws.ToString(group.VpcId))
-	}
-	return nil
-}
-
-func (c *efsCreator) ownedFileSystems(ctx context.Context) ([]efstypes.FileSystemDescription, error) {
+// listOwnedFileSystems lists the cluster's owned EFS file systems, optionally
+// only those with the given Name tag. An empty name matches every volume's
+// file systems.
+func (c *efsCreator) listOwnedFileSystems(ctx context.Context, name string) ([]efstypes.FileSystemDescription, error) {
 	var systems []efstypes.FileSystemDescription
-	var marker *string
-	for {
-		result, err := c.efs.DescribeFileSystems(ctx, &awsefs.DescribeFileSystemsInput{Marker: marker})
+	paginator := awsefs.NewDescribeFileSystemsPaginator(c.efs, &awsefs.DescribeFileSystemsInput{})
+	for paginator.HasMorePages() {
+		result, err := paginator.NextPage(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("describe EFS file systems: %w", err)
 		}
 		for _, fs := range result.FileSystems {
-			if aws.ToString(fs.Name) == fmt.Sprintf(efsVolumeNameFormat, c.infraName) && hasEFSTag(fs.Tags, c.clusterTag(), "owned") {
+			if (name == "" || aws.ToString(fs.Name) == name) && hasEFSTag(fs.Tags, c.clusterTag(), "owned") {
 				systems = append(systems, fs)
 			}
 		}
-		if result.NextMarker == nil || *result.NextMarker == "" {
-			return systems, nil
-		}
-		marker = result.NextMarker
 	}
+	return systems, nil
+}
+
+// listFileSystemIDs returns the IDs of this volume's file systems.
+func (c *efsCreator) listFileSystemIDs(ctx context.Context) ([]string, error) {
+	fileSystems, err := c.listOwnedFileSystems(ctx, c.fileSystemName())
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(fileSystems))
+	for _, fileSystem := range fileSystems {
+		ids = append(ids, aws.ToString(fileSystem.FileSystemId))
+	}
+	return ids, nil
+}
+
+func (c *efsCreator) writeStorageClassAndManifest(fsID, singleZone string) error {
+	storageClassAsset := "overlays/aws-efs/testing/sc.yaml"
+	if singleZone != "" {
+		storageClassAsset = "overlays/aws-efs/testing/sc-single-zone.yaml"
+	}
+	if err := writeAsset(storageClassAsset, storageClassLocation, map[string]string{"${storageclassname}": c.storageClassName(), "${filesystemid}": fsID, "${zone}": singleZone}); err != nil {
+		return err
+	}
+	return writeAsset("overlays/aws-efs/testing/manifest.yaml", manifestLocation, map[string]string{"${storageclassname}": c.storageClassName()})
+}
+
+// deleteFileSystem removes access points and mount targets before deleting
+// the file system and waiting for it to disappear.
+func (c *efsCreator) deleteFileSystem(ctx context.Context, fsID string) error {
+	// EFS accepts file-system deletion only once its access points and mount
+	// targets are gone.
+	points, err := c.listAccessPoints(ctx, fsID)
+	if err != nil {
+		return err
+	}
+	for _, point := range points {
+		if _, err := c.efs.DeleteAccessPoint(ctx, &awsefs.DeleteAccessPointInput{AccessPointId: point.AccessPointId}); err != nil {
+			return err
+		}
+	}
+	targets, err := c.listMountTargets(ctx, fsID)
+	if err != nil {
+		return err
+	}
+	for _, target := range targets {
+		if _, err := c.efs.DeleteMountTarget(ctx, &awsefs.DeleteMountTargetInput{MountTargetId: target.MountTargetId}); err != nil {
+			return err
+		}
+	}
+	// Mount-target network interfaces are asynchronously deleted. Waiting here
+	// prevents a transient dependency violation from failing file-system cleanup.
+	if err := c.waitForMountTargetsDeleted(ctx, fsID); err != nil {
+		return err
+	}
+	if _, err := c.efs.DeleteFileSystem(ctx, &awsefs.DeleteFileSystemInput{FileSystemId: aws.String(fsID)}); err != nil && !isNotFound(err) {
+		return err
+	}
+	c.logf("waiting for file system %q to be deleted", fsID)
+	return pollUntil(ctx, "waiting for EFS file system "+fsID+" to be deleted", func(ctx context.Context) (bool, error) {
+		_, err := c.efs.DescribeFileSystems(ctx, &awsefs.DescribeFileSystemsInput{FileSystemId: aws.String(fsID)})
+		if isNotFound(err) {
+			return true, nil
+		}
+		if err != nil {
+			return false, fmt.Errorf("describe EFS file system %s during deletion: %w", fsID, err)
+		}
+		return false, nil
+	})
+}
+
+// waitForMountTargetsDeleted waits until no mount targets of the file system
+// remain or all of them reach the deleted state.
+func (c *efsCreator) waitForMountTargetsDeleted(ctx context.Context, fsID string) error {
+	c.logf("waiting for mount targets of file system %q to be deleted", fsID)
+	return pollUntil(ctx, "waiting for mount targets of EFS file system "+fsID+" to be deleted", func(ctx context.Context) (bool, error) {
+		targets, err := c.listMountTargets(ctx, fsID)
+		if err != nil {
+			return false, err
+		}
+		for _, target := range targets {
+			if target.LifeCycleState != efstypes.LifeCycleStateDeleted {
+				return false, nil
+			}
+		}
+		return true, nil
+	})
+}
+
+// deleteSecurityGroup removes the volume's security group if it exists.
+func (c *efsCreator) deleteSecurityGroup(ctx context.Context) error {
+	groups, err := c.ec2.DescribeSecurityGroups(ctx, &ec2.DescribeSecurityGroupsInput{Filters: []ec2types.Filter{{Name: aws.String("group-name"), Values: []string{c.securityGroupName()}}}})
+	if err != nil {
+		return err
+	}
+	if len(groups.SecurityGroups) == 0 {
+		return nil
+	}
+	_, err = c.ec2.DeleteSecurityGroup(ctx, &ec2.DeleteSecurityGroupInput{GroupId: groups.SecurityGroups[0].GroupId})
+	if isNotFound(err) {
+		return nil
+	}
+	return err
+}
+
+// listAccessPoints lists every page of access points of a file system.
+func (c *efsCreator) listAccessPoints(ctx context.Context, fsID string) ([]efstypes.AccessPointDescription, error) {
+	var points []efstypes.AccessPointDescription
+	paginator := awsefs.NewDescribeAccessPointsPaginator(c.efs, &awsefs.DescribeAccessPointsInput{FileSystemId: aws.String(fsID)})
+	for paginator.HasMorePages() {
+		result, err := paginator.NextPage(ctx)
+		if err != nil {
+			return nil, err
+		}
+		points = append(points, result.AccessPoints...)
+	}
+	return points, nil
+}
+
+// listMountTargets lists every page of mount targets of a file system.
+func (c *efsCreator) listMountTargets(ctx context.Context, fsID string) ([]efstypes.MountTargetDescription, error) {
+	var targets []efstypes.MountTargetDescription
+	paginator := awsefs.NewDescribeMountTargetsPaginator(c.efs, &awsefs.DescribeMountTargetsInput{FileSystemId: aws.String(fsID)})
+	for paginator.HasMorePages() {
+		result, err := paginator.NextPage(ctx)
+		if err != nil {
+			return nil, err
+		}
+		targets = append(targets, result.MountTargets...)
+	}
+	return targets, nil
 }
 
 func hasEFSTag(tags []efstypes.Tag, key, value string) bool {
@@ -222,21 +434,15 @@ func hasEFSTag(tags []efstypes.Tag, key, value string) bool {
 	return false
 }
 
-func (c *efsCreator) clusterTag() string {
-	return clusterTag(c.infraName)
-}
-
-func (c *efsCreator) writeTestInputs(singleZone string) error {
-	storageClassAsset := "overlays/aws-efs/testing/sc.yaml"
-	if singleZone != "" {
-		storageClassAsset = "overlays/aws-efs/testing/sc-single-zone.yaml"
+// efsPersistentVolumeUsesFileSystem matches PVs served by the EFS CSI driver
+// whose volume handle addresses one of the given file systems. EFS handles
+// are the file-system ID, optionally followed by "::" and an access-point ID;
+// matching the leading segment keeps S3 Files handles (which start with
+// "s3files:") from matching.
+func efsPersistentVolumeUsesFileSystem(pv *corev1.PersistentVolume, fsIDs sets.Set[string]) bool {
+	if pv.Spec.CSI == nil || pv.Spec.CSI.Driver != efsCSIDriverName {
+		return false
 	}
-	if err := writeAsset(storageClassAsset, storageClassLocation, map[string]string{"${storageclassname}": efsStorageClassName, "${filesystemid}": c.fsID, "${zone}": singleZone}); err != nil {
-		return err
-	}
-	return writeAsset("overlays/aws-efs/testing/manifest.yaml", manifestLocation, map[string]string{"${storageclassname}": efsStorageClassName})
-}
-
-func (c *efsCreator) Delete(ctx context.Context, force bool) error {
-	return errors.New("delete operation not implemented for EFS")
+	handle, _, _ := strings.Cut(pv.Spec.CSI.VolumeHandle, ":")
+	return fsIDs.Has(handle)
 }
