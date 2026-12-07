@@ -30,7 +30,13 @@ const (
 	metricsCertSecretName         = "aws-efs-csi-driver-controller-metrics-serving-cert"
 	trustedCAConfigMap            = "aws-efs-csi-driver-trusted-ca-bundle"
 	stsControllerIAMRoleARNEnvVar = "ROLEARN"
+	stsNodeIAMRoleARNEnvVar       = "NODE_ROLEARN"
 	cloudTokenPath                = "/var/run/secrets/openshift/serviceaccount/token"
+
+	// Standard AWS web identity environment variables, read by the AWS SDKs
+	// and by the efs-utils mount helper.
+	awsRoleARNEnvVar              = "AWS_ROLE_ARN"
+	awsWebIdentityTokenFileEnvVar = "AWS_WEB_IDENTITY_TOKEN_FILE"
 
 	generatedAssetBase = "overlays/aws-efs/generated"
 )
@@ -106,10 +112,10 @@ func GetAWSEFSOperatorConfig() *config.OperatorConfig {
 // after a client connection + cluster flavour are established.
 func GetAWSEFSOperatorControllerConfig(ctx context.Context, flavour generator.ClusterFlavour, c *clients.Clients) (*config.OperatorControllerConfig, error) {
 	cfg := operator.NewDefaultOperatorControllerConfig(flavour, c, "AWSEFS")
-	cfg.AddDeploymentHookBuilders(c, withCABundleDeploymentHook, withFIPSDeploymentHook, withCustomTags)
+	cfg.AddDeploymentHookBuilders(c, withCABundleDeploymentHook, withFIPSDeploymentHook, withCustomTags, withSTSWebIdentityDeploymentHook)
 	cfg.DeploymentWatchedSecretNames = append(cfg.DeploymentWatchedSecretNames, cloudCredSecretName, metricsCertSecretName)
 	cfg.DaemonSetWatchedSecretNames = append(cfg.DaemonSetWatchedSecretNames, nodeCloudCredSecretName)
-	cfg.AddDaemonSetHookBuilders(c, withCABundleDaemonSetHook, withFIPSDaemonSetHook, withVolumeMetricsDaemonSetHook)
+	cfg.AddDaemonSetHookBuilders(c, withCABundleDaemonSetHook, withFIPSDaemonSetHook, withVolumeMetricsDaemonSetHook, withSTSWebIdentityDaemonSetHook)
 	cfg.AddCredentialsRequestHook(stsCredentialsRequestHook)
 
 	accessPointsTagController := NewEFSAccessPointTagsController(cfg.GetControllerName("EFSAccessPointTagsController"), c, c.EventRecorder)
@@ -223,6 +229,74 @@ func stsCredentialsRequestHook(spec *opv1.OperatorSpec, cr *unstructured.Unstruc
 		return err
 	}
 	return nil
+}
+
+// On STS clusters, the credentials file in the driver's credentials secret has
+// a [default] profile with role_arn and web_identity_token_file only. The AWS
+// SDK resolves that profile, but the efs-utils mount helper selects a profile
+// only when it contains static access keys. Without one, it silently falls
+// back to the EC2 instance role. S3 Files mounts are always IAM-authorized, so
+// they are then denied, both on the node and in the controller, which mounts
+// the file system to delete access point directories.
+//
+// The standard AWS web identity environment variables, the ones EKS IRSA uses,
+// make efs-utils assume the driver's role directly. The role ARN comes from the
+// same operator environment variable that stsCredentialsRequestHook copies into
+// the CredentialsRequest, so it always matches the role in the secret.
+
+// withSTSWebIdentityDeploymentHook configures web identity credentials for the
+// controller when the operator runs in STS mode (ROLEARN is set).
+func withSTSWebIdentityDeploymentHook(_ *clients.Clients) (dc.DeploymentHookFunc, []factory.Informer) {
+	return withSTSWebIdentityDeploymentHookInternal(os.Getenv(stsControllerIAMRoleARNEnvVar))
+}
+
+func withSTSWebIdentityDeploymentHookInternal(roleARN string) (dc.DeploymentHookFunc, []factory.Informer) {
+	hook := func(_ *opv1.OperatorSpec, deployment *appsv1.Deployment) error {
+		setWebIdentityEnv(deployment.Spec.Template.Spec.Containers, roleARN)
+		return nil
+	}
+	return hook, []factory.Informer{}
+}
+
+// withSTSWebIdentityDaemonSetHook configures web identity credentials for the
+// node plugin when a node role is configured (NODE_ROLEARN is set).
+func withSTSWebIdentityDaemonSetHook(_ *clients.Clients) (csidrivernodeservicecontroller.DaemonSetHookFunc, []factory.Informer) {
+	return withSTSWebIdentityDaemonSetHookInternal(os.Getenv(stsNodeIAMRoleARNEnvVar))
+}
+
+func withSTSWebIdentityDaemonSetHookInternal(roleARN string) (csidrivernodeservicecontroller.DaemonSetHookFunc, []factory.Informer) {
+	hook := func(_ *opv1.OperatorSpec, daemonSet *appsv1.DaemonSet) error {
+		setWebIdentityEnv(daemonSet.Spec.Template.Spec.Containers, roleARN)
+		return nil
+	}
+	return hook, []factory.Informer{}
+}
+
+// setWebIdentityEnv sets the AWS web identity environment variables on the
+// csi-driver container. It does nothing outside STS mode (empty roleARN), so
+// clusters with static credentials keep their current behavior.
+func setWebIdentityEnv(containers []corev1.Container, roleARN string) {
+	if roleARN == "" {
+		return
+	}
+	for i := range containers {
+		if containers[i].Name != "csi-driver" {
+			continue
+		}
+		containers[i].Env = setEnvVar(containers[i].Env, awsRoleARNEnvVar, roleARN)
+		containers[i].Env = setEnvVar(containers[i].Env, awsWebIdentityTokenFileEnvVar, cloudTokenPath)
+	}
+}
+
+// setEnvVar replaces the value of an existing environment variable or appends it.
+func setEnvVar(env []corev1.EnvVar, name, value string) []corev1.EnvVar {
+	for i := range env {
+		if env[i].Name == name {
+			env[i] = corev1.EnvVar{Name: name, Value: value}
+			return env
+		}
+	}
+	return append(env, corev1.EnvVar{Name: name, Value: value})
 }
 
 func withVolumeMetricsDaemonSetHook(c *clients.Clients) (csidrivernodeservicecontroller.DaemonSetHookFunc, []factory.Informer) {

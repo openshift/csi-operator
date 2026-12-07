@@ -218,6 +218,144 @@ func Test_WithFIPSDaemonSetHook(t *testing.T) {
 	}
 }
 
+// webIdentityEnv returns the web identity environment variables of a container,
+// failing when either is set more than once.
+func webIdentityEnv(t *testing.T, container corev1.Container) map[string]string {
+	t.Helper()
+	env := map[string]string{}
+	for _, e := range container.Env {
+		if e.Name != awsRoleARNEnvVar && e.Name != awsWebIdentityTokenFileEnvVar {
+			continue
+		}
+		if _, dup := env[e.Name]; dup {
+			t.Errorf("container %s: env var %s set more than once", container.Name, e.Name)
+		}
+		env[e.Name] = e.Value
+	}
+	return env
+}
+
+func assertWebIdentityEnv(t *testing.T, containers []corev1.Container, expected map[string]string) {
+	t.Helper()
+	found := false
+	for _, container := range containers {
+		got := webIdentityEnv(t, container)
+		if container.Name != "csi-driver" {
+			if len(got) != 0 {
+				t.Errorf("container %s: unexpected web identity env %+v", container.Name, got)
+			}
+			continue
+		}
+		found = true
+		if !reflect.DeepEqual(got, expected) {
+			t.Errorf("csi-driver: expected web identity env %+v, got %+v", expected, got)
+		}
+	}
+	if !found {
+		t.Errorf("container csi-driver not found")
+	}
+}
+
+func Test_WithSTSWebIdentityHooks(t *testing.T) {
+	const testARN = "arn:aws:iam::123456789012:role/test-openshift-cluster-csi-drivers-aws-efs-cloud-cre"
+	tests := []struct {
+		name     string
+		roleARN  string
+		expected map[string]string
+	}{
+		{
+			name:     "not STS",
+			roleARN:  "",
+			expected: map[string]string{},
+		},
+		{
+			name:    "STS",
+			roleARN: testARN,
+			expected: map[string]string{
+				awsRoleARNEnvVar:              testARN,
+				awsWebIdentityTokenFileEnvVar: cloudTokenPath,
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run("controller "+tt.name, func(t *testing.T) {
+			cr := clients.GetFakeOperatorCR()
+			hook, _ := withSTSWebIdentityDeploymentHookInternal(tt.roleARN)
+			deployment := getTestDeployment()
+			// Run twice: hooks must be idempotent.
+			for i := 0; i < 2; i++ {
+				if err := hook(&cr.Spec.OperatorSpec, deployment); err != nil {
+					t.Fatalf("unexpected hook error: %v", err)
+				}
+			}
+			assertWebIdentityEnv(t, deployment.Spec.Template.Spec.Containers, tt.expected)
+		})
+		t.Run("node "+tt.name, func(t *testing.T) {
+			cr := clients.GetFakeOperatorCR()
+			hook, _ := withSTSWebIdentityDaemonSetHookInternal(tt.roleARN)
+			daemonSet := getTestDaemonSet()
+			for i := 0; i < 2; i++ {
+				if err := hook(&cr.Spec.OperatorSpec, daemonSet); err != nil {
+					t.Fatalf("unexpected hook error: %v", err)
+				}
+			}
+			assertWebIdentityEnv(t, daemonSet.Spec.Template.Spec.Containers, tt.expected)
+		})
+	}
+}
+
+func Test_WithSTSWebIdentityHooksReadOperatorEnv(t *testing.T) {
+	const controllerARN = "arn:aws:iam::123456789012:role/controller"
+	const nodeARN = "arn:aws:iam::123456789012:role/node"
+	t.Setenv(stsControllerIAMRoleARNEnvVar, controllerARN)
+	t.Setenv(stsNodeIAMRoleARNEnvVar, nodeARN)
+	cr := clients.GetFakeOperatorCR()
+
+	deploymentHook, _ := withSTSWebIdentityDeploymentHook(nil)
+	deployment := getTestDeployment()
+	if err := deploymentHook(&cr.Spec.OperatorSpec, deployment); err != nil {
+		t.Fatalf("unexpected hook error: %v", err)
+	}
+	assertWebIdentityEnv(t, deployment.Spec.Template.Spec.Containers, map[string]string{
+		awsRoleARNEnvVar:              controllerARN,
+		awsWebIdentityTokenFileEnvVar: cloudTokenPath,
+	})
+
+	daemonSetHook, _ := withSTSWebIdentityDaemonSetHook(nil)
+	daemonSet := getTestDaemonSet()
+	if err := daemonSetHook(&cr.Spec.OperatorSpec, daemonSet); err != nil {
+		t.Fatalf("unexpected hook error: %v", err)
+	}
+	assertWebIdentityEnv(t, daemonSet.Spec.Template.Spec.Containers, map[string]string{
+		awsRoleARNEnvVar:              nodeARN,
+		awsWebIdentityTokenFileEnvVar: cloudTokenPath,
+	})
+}
+
+func Test_WebIdentityTokenMounted(t *testing.T) {
+	// The token file the env var points to must be mounted into csi-driver.
+	tokenDir := cloudTokenPath[:strings.LastIndex(cloudTokenPath, "/")]
+	for name, spec := range map[string]corev1.PodSpec{
+		"controller": getTestDeployment().Spec.Template.Spec,
+		"node":       getTestDaemonSet().Spec.Template.Spec,
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, container := range spec.Containers {
+				if container.Name != "csi-driver" {
+					continue
+				}
+				for _, mount := range container.VolumeMounts {
+					if mount.MountPath == tokenDir {
+						return
+					}
+				}
+				t.Fatalf("csi-driver does not mount %s", tokenDir)
+			}
+			t.Fatal("container csi-driver not found")
+		})
+	}
+}
+
 func Test_StsCredentialsRequestHook(t *testing.T) {
 	testARN := "arn:aws:iam::301721915996:role/user-123x-4567--efs-csi-driver-role"
 
