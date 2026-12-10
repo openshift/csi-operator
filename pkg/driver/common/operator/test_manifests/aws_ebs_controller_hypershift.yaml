@@ -336,6 +336,7 @@ spec:
         volumeMounts:
         - mountPath: /csi
           name: socket-dir
+      initContainers:
       - args:
         - --service-account-namespace=openshift-cluster-csi-drivers
         - --service-account-name=aws-ebs-csi-driver-controller-sa
@@ -352,6 +353,15 @@ spec:
           requests:
             cpu: 10m
             memory: 10Mi
+        restartPolicy: Always
+        startupProbe:
+          exec:
+            command:
+            - test
+            - -f
+            - /var/run/secrets/openshift/serviceaccount/token
+          failureThreshold: 60
+          periodSeconds: 1
         volumeMounts:
         - mountPath: /var/run/secrets/openshift/serviceaccount
           name: bound-sa-token
