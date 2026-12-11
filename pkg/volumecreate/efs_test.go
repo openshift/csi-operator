@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -13,6 +14,10 @@ import (
 	awsefs "github.com/aws/aws-sdk-go-v2/service/efs"
 	efstypes "github.com/aws/aws-sdk-go-v2/service/efs/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3files"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
+	kubeclient "k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 )
 
 func TestCreatorRequestsPropagateContext(t *testing.T) {
@@ -34,10 +39,10 @@ func TestCreatorRequestsPropagateContext(t *testing.T) {
 			var err error
 			if backend == "efs" {
 				c := &efsCreator{efs: awsefs.NewFromConfig(cfg)}
-				_, err = c.ownedFileSystems(ctx)
+				_, err = c.listOwnedFileSystems(ctx, "")
 			} else {
-				c := &s3FilesCreator{s3files: s3files.NewFromConfig(cfg)}
-				_, err = c.ownedFileSystems(ctx)
+				c := &s3FilesCreator{s3FilesInfra: &s3FilesInfra{genericCreator: &genericCreator{}, s3files: s3files.NewFromConfig(cfg)}}
+				_, err = c.listOwnedFileSystems(ctx, "")
 			}
 			if !errors.Is(err, context.Canceled) {
 				t.Fatalf("ownedFileSystems() = %v, want context.Canceled", err)
@@ -55,7 +60,7 @@ func TestEFSStatusWithoutResources(t *testing.T) {
 		reviewResponse{operation: "DescribeSecurityGroups", status: 200, body: `<DescribeSecurityGroupsResponse><securityGroupInfo/></DescribeSecurityGroupsResponse>`},
 	)
 	c := &efsCreator{
-		genericCreator: &genericCreator{infraName: "test", ec2: ec2.NewFromConfig(cfg)},
+		genericCreator: &genericCreator{infraName: "test", ec2: ec2.NewFromConfig(cfg), kube: emptyKubeClient(t)},
 		efs:            awsefs.NewFromConfig(cfg),
 	}
 	if err := c.Status(context.Background()); err != nil {
@@ -63,15 +68,30 @@ func TestEFSStatusWithoutResources(t *testing.T) {
 	}
 }
 
-func TestWriteEFSTestInputsMatchesAssets(t *testing.T) {
+// emptyKubeClient returns a client whose PV and PVC lists are always empty.
+func emptyKubeClient(t *testing.T) *kubeclient.Clientset {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"apiVersion":"v1","items":[]}`))
+	}))
+	t.Cleanup(server.Close)
+	client, err := kubeclient.NewForConfig(&rest.Config{Host: server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return client
+}
+
+func TestWriteStorageClassAndManifestMatchesAssets(t *testing.T) {
 	dir := t.TempDir()
 	storageClass := filepath.Join(dir, "sc.yaml")
 	manifest := filepath.Join(dir, "manifest.yaml")
 	t.Setenv(storageClassLocation, storageClass)
 	t.Setenv(manifestLocation, manifest)
 
-	c := &efsCreator{fsID: "fs-1234"}
-	if err := c.writeTestInputs("us-east-1a"); err != nil {
+	c := &efsCreator{}
+	if err := c.writeStorageClassAndManifest("fs-1234", "us-east-1a"); err != nil {
 		t.Fatal(err)
 	}
 	gotStorageClass, err := os.ReadFile(storageClass)
@@ -144,5 +164,27 @@ func TestHasEFSTag(t *testing.T) {
 func TestClusterTag(t *testing.T) {
 	if got, want := clusterTag("test-cluster"), "kubernetes.io/cluster/test-cluster"; got != want {
 		t.Fatalf("clusterTag() = %q, want %q", got, want)
+	}
+}
+
+func TestEFSPersistentVolumeUsesFileSystem(t *testing.T) {
+	pv := func(driver, handle string) *corev1.PersistentVolume {
+		return &corev1.PersistentVolume{Spec: corev1.PersistentVolumeSpec{PersistentVolumeSource: corev1.PersistentVolumeSource{CSI: &corev1.CSIPersistentVolumeSource{Driver: driver, VolumeHandle: handle}}}}
+	}
+	fsIDs := sets.New("fs-target")
+	for _, test := range []struct {
+		name string
+		pv   *corev1.PersistentVolume
+		want bool
+	}{
+		{name: "plain handle", pv: pv(efsCSIDriverName, "fs-target"), want: true},
+		{name: "access-point handle", pv: pv(efsCSIDriverName, "fs-target::fsap-1"), want: true},
+		{name: "other file system", pv: pv(efsCSIDriverName, "fs-other"), want: false},
+		{name: "s3files handle of same file system", pv: pv(efsCSIDriverName, "s3files:fs-target:/ap"), want: false},
+		{name: "other driver", pv: pv("other.csi.example", "fs-target"), want: false},
+	} {
+		if got := efsPersistentVolumeUsesFileSystem(test.pv, fsIDs); got != test.want {
+			t.Errorf("%s: efsPersistentVolumeUsesFileSystem() = %v, want %v", test.name, got, test.want)
+		}
 	}
 }

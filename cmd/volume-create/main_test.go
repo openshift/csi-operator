@@ -27,27 +27,42 @@ func TestCommandHelp(t *testing.T) {
 		{
 			name: "efs create",
 			args: []string{"efs", "create", "--help"},
-			want: []string{"--kubeconfig", "--single-zone", "--local-aws-creds"},
+			want: []string{"--kubeconfig", "--single-zone", "--volume-name", "--local-aws-creds"},
+		},
+		{
+			name: "efs delete",
+			args: []string{"efs", "delete", "--help"},
+			want: []string{"--kubeconfig", "--force", "--volume-name", "--local-aws-creds"},
+		},
+		{
+			name: "efs list",
+			args: []string{"efs", "list", "--help"},
+			want: []string{"--kubeconfig", "--local-aws-creds"},
 		},
 		{
 			name: "efs status",
 			args: []string{"efs", "status", "--help"},
-			want: []string{"--kubeconfig", "--local-aws-creds"},
+			want: []string{"--kubeconfig", "--volume-name", "--local-aws-creds"},
 		},
 		{
 			name: "s3 create",
 			args: []string{"s3", "create", "--help"},
-			want: []string{"--kubeconfig", "--single-zone", "--local-aws-creds"},
+			want: []string{"--kubeconfig", "--single-zone", "--volume-name", "--skip-permissions", "--local-aws-creds"},
 		},
 		{
 			name: "s3 delete",
 			args: []string{"s3", "delete", "--help"},
-			want: []string{"--kubeconfig", "--force", "--local-aws-creds"},
+			want: []string{"--kubeconfig", "--force", "--volume-name", "--skip-permissions", "--local-aws-creds"},
+		},
+		{
+			name: "s3 list",
+			args: []string{"s3", "list", "--help"},
+			want: []string{"--kubeconfig", "--local-aws-creds"},
 		},
 		{
 			name: "s3 status",
 			args: []string{"s3", "status", "--help"},
-			want: []string{"--kubeconfig", "--local-aws-creds"},
+			want: []string{"--kubeconfig", "--volume-name", "--local-aws-creds"},
 		},
 	}
 
@@ -89,6 +104,10 @@ func TestOperationFlagsAreLimitedToTheirCommands(t *testing.T) {
 		{args: []string{"efs", "create", "--listen", "127.0.0.1:8080"}},
 		{args: []string{"efs", "create", "--namespace", "default"}},
 		{args: []string{"efs", "create", "--terminate-on-files", "file"}},
+		{args: []string{"s3", "list", "--volume-name", "v2"}},
+		{args: []string{"s3", "list", "--force"}},
+		{args: []string{"efs", "list", "--volume-name", "v2"}},
+		{args: []string{"efs", "create", "--skip-permissions"}},
 		{args: []string{"efs", "status", "--single-zone", "us-east-1a"}},
 	}
 
@@ -108,20 +127,24 @@ func TestOperationFlagsAreLimitedToTheirCommands(t *testing.T) {
 }
 
 type recordingCreator struct {
-	config     *rest.Config
-	ctx        context.Context
-	local      bool
-	singleZone string
-	force      bool
-	operation  string
+	config          *rest.Config
+	ctx             context.Context
+	local           bool
+	volumeName      string
+	skipPermissions bool
+	singleZone      string
+	force           bool
+	operation       string
 }
 
 var _ volumecreate.Creator = &recordingCreator{}
 
-func (b *recordingCreator) Init(ctx context.Context, config *rest.Config, local bool) error {
+func (b *recordingCreator) Init(ctx context.Context, config *rest.Config, opts volumecreate.Options) error {
 	b.config = config
 	b.ctx = ctx
-	b.local = local
+	b.local = opts.LocalCredentials
+	b.volumeName = opts.VolumeName
+	b.skipPermissions = opts.SkipPermissions
 	return nil
 }
 
@@ -134,6 +157,11 @@ func (b *recordingCreator) Create(ctx context.Context, singleZone string) error 
 func (b *recordingCreator) Delete(ctx context.Context, force bool) error {
 	b.force = force
 	b.operation = "delete"
+	return ctx.Err()
+}
+
+func (b *recordingCreator) List(ctx context.Context) error {
+	b.operation = "list"
 	return ctx.Err()
 }
 
@@ -196,16 +224,57 @@ func TestCreateCommandDispatchesSingleZone(t *testing.T) {
 	}
 	backend := &recordingCreator{}
 	localCredentials := false
-	cmd := newCreateCommand("test", "zone", backend, &localCredentials)
+	cmd := newCreateCommand("test", "zone", backend, &localCredentials, "")
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	cmd.SetContext(ctx)
-	cmd.SetArgs([]string{"--kubeconfig", configPath, "--single-zone", "us-east-1a"})
+	cmd.SetArgs([]string{"--kubeconfig", configPath, "--single-zone", "us-east-1a", "--volume-name", "v2"})
 	if err := cmd.Execute(); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Execute() = %v, want context.Canceled", err)
 	}
-	if backend.ctx != ctx || backend.operation != "create" || backend.singleZone != "us-east-1a" || backend.force || backend.local {
-		t.Fatalf("backend received ctx=%v operation=%q zone=%q force=%v local=%v", backend.ctx, backend.operation, backend.singleZone, backend.force, backend.local)
+	if backend.ctx != ctx || backend.operation != "create" || backend.singleZone != "us-east-1a" || backend.force || backend.local || backend.volumeName != "v2" {
+		t.Fatalf("backend received ctx=%v operation=%q zone=%q force=%v local=%v volume=%q", backend.ctx, backend.operation, backend.singleZone, backend.force, backend.local, backend.volumeName)
+	}
+}
+
+func TestVolumeNameValidation(t *testing.T) {
+	backend := &recordingCreator{}
+	localCredentials := false
+	for _, test := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{name: "uppercase rejected", args: []string{"--volume-name", "Bad"}, want: "invalid volume name"},
+		{name: "underscore rejected", args: []string{"--volume-name", "a_b"}, want: "invalid volume name"},
+		{name: "leading hyphen rejected", args: []string{"--volume-name", "-bad"}, want: "invalid volume name"},
+		{name: "too long rejected", args: []string{"--volume-name", "abcdefghijklmnopqrstuvwxyz"}, want: "invalid volume name"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cmd := newCreateCommand("test", "zone", backend, &localCredentials, "")
+			cmd.SetArgs(test.args)
+			err := cmd.Execute()
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("Execute() = %v, want error containing %q", err, test.want)
+			}
+			if backend.operation != "" {
+				t.Fatalf("backend was invoked with volume %q despite validation failure", backend.volumeName)
+			}
+		})
+	}
+}
+
+func TestCreateCommandDispatchesSkipPermissions(t *testing.T) {
+	configPath := writeKubeconfig(t, "https://example.invalid")
+	backend := &recordingCreator{}
+	localCredentials := false
+	cmd := newCreateCommand("test", "zone", backend, &localCredentials, "skip permissions help")
+	cmd.SetArgs([]string{"--kubeconfig", configPath, "--skip-permissions"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if backend.operation != "create" || !backend.skipPermissions {
+		t.Fatalf("backend received operation=%q skipPermissions=%v, want create and skipPermissions", backend.operation, backend.skipPermissions)
 	}
 }
 
@@ -213,7 +282,7 @@ func TestDeleteCommandDispatchesForce(t *testing.T) {
 	configPath := writeKubeconfig(t, "https://example.invalid")
 	backend := &recordingCreator{}
 	localCredentials := false
-	cmd := newDeleteCommand("test", backend, &localCredentials)
+	cmd := newDeleteCommand("test", backend, &localCredentials, "")
 	cmd.SetArgs([]string{"--kubeconfig", configPath, "--force"})
 	if err := cmd.Execute(); err != nil {
 		t.Fatal(err)
