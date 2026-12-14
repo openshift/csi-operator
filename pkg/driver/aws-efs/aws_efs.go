@@ -32,6 +32,14 @@ const (
 	stsControllerIAMRoleARNEnvVar = "ROLEARN"
 	cloudTokenPath                = "/var/run/secrets/openshift/serviceaccount/token"
 
+	// AWS_PROFILE is read by efs-utils' get_aws_profile() before the
+	// file-based detection. Setting it to "default" makes the mount helper
+	// resolve the [default] profile from the shared credentials/config file
+	// (rendered by the init container from the ccoctl-generated secret)
+	// instead of falling back to the EC2 instance role. This fixes S3 Files
+	// mounts on STS clusters (OCPBUGS-153178).
+	awsProfileEnvVar = "AWS_PROFILE"
+
 	generatedAssetBase = "overlays/aws-efs/generated"
 )
 
@@ -106,10 +114,10 @@ func GetAWSEFSOperatorConfig() *config.OperatorConfig {
 // after a client connection + cluster flavour are established.
 func GetAWSEFSOperatorControllerConfig(ctx context.Context, flavour generator.ClusterFlavour, c *clients.Clients) (*config.OperatorControllerConfig, error) {
 	cfg := operator.NewDefaultOperatorControllerConfig(flavour, c, "AWSEFS")
-	cfg.AddDeploymentHookBuilders(c, withCABundleDeploymentHook, withFIPSDeploymentHook, withCustomTags)
+	cfg.AddDeploymentHookBuilders(c, withCABundleDeploymentHook, withFIPSDeploymentHook, withCustomTags, withAWSProfileDeploymentHook)
 	cfg.DeploymentWatchedSecretNames = append(cfg.DeploymentWatchedSecretNames, cloudCredSecretName, metricsCertSecretName)
 	cfg.DaemonSetWatchedSecretNames = append(cfg.DaemonSetWatchedSecretNames, nodeCloudCredSecretName)
-	cfg.AddDaemonSetHookBuilders(c, withCABundleDaemonSetHook, withFIPSDaemonSetHook, withVolumeMetricsDaemonSetHook)
+	cfg.AddDaemonSetHookBuilders(c, withCABundleDaemonSetHook, withFIPSDaemonSetHook, withVolumeMetricsDaemonSetHook, withAWSProfileDaemonSetHook)
 	cfg.AddCredentialsRequestHook(stsCredentialsRequestHook)
 
 	accessPointsTagController := NewEFSAccessPointTagsController(cfg.GetControllerName("EFSAccessPointTagsController"), c, c.EventRecorder)
@@ -195,6 +203,86 @@ func withFIPSDaemonSetHookInternal(fipsEnbaled string) (csidrivernodeservicecont
 
 func withFIPSDaemonSetHook(c *clients.Clients) (csidrivernodeservicecontroller.DaemonSetHookFunc, []factory.Informer) {
 	return withFIPSDaemonSetHookInternal(getFIPSEnabled())
+}
+
+// withAWSProfileDeploymentHook sets AWS_PROFILE on the controller's csi-driver
+// container when the operator itself has AWS_PROFILE set (via the Subscription
+// config.env). This makes efs-utils resolve the [default] profile from the
+// shared credentials/config file — rendered by the init container from the
+// ccoctl-generated secret — instead of falling back to the EC2 instance role,
+// which has no EFS/S3 Files client permissions on STS clusters.
+//
+// On non-STS clusters (CCO mint/passthrough), the profile file contains
+// static keys of the minted IAM user; setting AWS_PROFILE makes efs-utils use
+// the same identity as the AWS SDK (the driver's own API calls), which is
+// the intended behavior.
+//
+// When AWS_PROFILE is not set on the operator (no Subscription config), the
+// hook is a no-op and stock efs-utils behavior is preserved — important for
+// cross-account EFS setups that rely on the EC2 instance role fallback.
+//
+// Cross-account note: when AWS_PROFILE is set, ALL IAM-authorized mounts in
+// the driver containers use the profile-based identity. The controller-side
+// cross-account cleanup mounts (mount -t efs -o tls,iam) will use the
+// operator/controller role instead of the instance role. To keep cross-account
+// EFS working, the operator/controller role must include EFS client
+// permissions (elasticfilesystem:ClientMount, ClientWrite, ClientRootAccess,
+// or simply elasticfilesystem:*). ccoctl-generated roles already include
+// elasticfilesystem:* via the CredentialsRequest; hand-made roles (e.g. the
+// CI cross-account setup) need the additional grant — attach
+// AmazonElasticFileSystemClientFullAccess or add the Client* actions to the
+// role's inline policy.
+func withAWSProfileDeploymentHook(_ *clients.Clients) (dc.DeploymentHookFunc, []factory.Informer) {
+	return withAWSProfileDeploymentHookInternal(os.Getenv(awsProfileEnvVar))
+}
+
+func withAWSProfileDeploymentHookInternal(profile string) (dc.DeploymentHookFunc, []factory.Informer) {
+	hook := func(_ *opv1.OperatorSpec, deployment *appsv1.Deployment) error {
+		setAWSProfileEnv(deployment.Spec.Template.Spec.Containers, profile)
+		return nil
+	}
+	return hook, []factory.Informer{}
+}
+
+// withAWSProfileDaemonSetHook sets AWS_PROFILE on the node plugin's csi-driver
+// container, same as withAWSProfileDeploymentHook but for the DaemonSet.
+func withAWSProfileDaemonSetHook(_ *clients.Clients) (csidrivernodeservicecontroller.DaemonSetHookFunc, []factory.Informer) {
+	return withAWSProfileDaemonSetHookInternal(os.Getenv(awsProfileEnvVar))
+}
+
+func withAWSProfileDaemonSetHookInternal(profile string) (csidrivernodeservicecontroller.DaemonSetHookFunc, []factory.Informer) {
+	hook := func(_ *opv1.OperatorSpec, daemonSet *appsv1.DaemonSet) error {
+		setAWSProfileEnv(daemonSet.Spec.Template.Spec.Containers, profile)
+		return nil
+	}
+	return hook, []factory.Informer{}
+}
+
+// setAWSProfileEnv sets the AWS_PROFILE environment variable on the csi-driver
+// container. It is a no-op when profile is empty (AWS_PROFILE not set on the
+// operator).
+func setAWSProfileEnv(containers []corev1.Container, profile string) {
+	if profile == "" {
+		return
+	}
+	for i := range containers {
+		if containers[i].Name != "csi-driver" {
+			continue
+		}
+		containers[i].Env = setEnvVar(containers[i].Env, awsProfileEnvVar, profile)
+	}
+}
+
+// setEnvVar replaces the value of an existing environment variable or appends
+// a new one.
+func setEnvVar(env []corev1.EnvVar, name, value string) []corev1.EnvVar {
+	for i := range env {
+		if env[i].Name == name {
+			env[i].Value = value
+			return env
+		}
+	}
+	return append(env, corev1.EnvVar{Name: name, Value: value})
 }
 
 func stsCredentialsRequestHook(spec *opv1.OperatorSpec, cr *unstructured.Unstructured) error {
