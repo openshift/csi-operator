@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -79,6 +81,32 @@ func TestNewGenericCreatorPropagatesCancellation(t *testing.T) {
 	}
 }
 
+func TestLogVolumeEntries(t *testing.T) {
+	collect := func(entries []volumeEntry) []string {
+		var lines []string
+		logVolumeEntries(func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }, entries)
+		return lines
+	}
+
+	got := collect([]volumeEntry{
+		{label: "run-b", id: "fs-3", state: "available"},
+		{label: "", id: "fs-1", state: "available"},
+		{label: "run-a", id: "fs-2", state: "creating"},
+	})
+	want := []string{
+		`volume "default" file system "fs-1": status=available`,
+		`volume "run-a" file system "fs-2": status=creating`,
+		`volume "run-b" file system "fs-3": status=available`,
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("logVolumeEntries() = %q, want %q", got, want)
+	}
+
+	if got := collect(nil); !slices.Equal(got, []string{"no volumes found"}) {
+		t.Fatalf("logVolumeEntries(nil) = %q, want the empty-list message", got)
+	}
+}
+
 func TestRoleARNFromCredentials(t *testing.T) {
 	credentials := "[default]\nrole_arn = arn:aws:iam::123456789012:role/test-role\nweb_identity_token_file = /var/run/secrets/openshift/serviceaccount/token\n"
 	arn, err := roleARNFromCredentials(credentials)
@@ -138,7 +166,9 @@ func secretKubeClient(t *testing.T, secrets map[string]map[string][]byte) *kubec
 		if !found {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusNotFound)
-			w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404}`))
+			if _, err := w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404}`)); err != nil {
+				t.Errorf("write not found status: %v", err)
+			}
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")

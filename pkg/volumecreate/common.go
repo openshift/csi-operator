@@ -116,9 +116,12 @@ type Options struct {
 	// historical unsuffixed resource names (see the package documentation
 	// for the volume and resource-sharing model).
 	VolumeName string
-	// SkipPermissions leaves all IAM permission changes to whatever manages
+	// SkipPermissions leaves the permission grants and revocations of the
+	// node instance roles and the CSI driver identities to whatever manages
 	// them out of band, for example ccoctl on STS clusters whose driver
-	// roles already carry the required permissions as inline policies.
+	// roles already carry the required permissions as inline policies. The
+	// S3 Files helper role and its bucket policy are not affected: they are
+	// still created and deleted by the tool.
 	SkipPermissions bool
 	// Stage selects how much of a volume's creation the S3 Files creator
 	// runs: provisioning only (StageProvision), cluster integration only
@@ -600,6 +603,22 @@ func describeOwnedSecurityGroups(ctx context.Context, client *ec2.Client, name, 
 	return result.SecurityGroups, nil
 }
 
+// deleteOwnedSecurityGroups deletes every security group with the given name
+// and ownership tag, tolerating groups that are already gone. Groups without
+// the ownership tag are never touched.
+func deleteOwnedSecurityGroups(ctx context.Context, client *ec2.Client, name, ownerTag string) error {
+	groups, err := describeOwnedSecurityGroups(ctx, client, name, ownerTag)
+	if err != nil {
+		return err
+	}
+	for _, group := range groups {
+		if _, err := client.DeleteSecurityGroup(ctx, &ec2.DeleteSecurityGroupInput{GroupId: group.GroupId}); skipNotFound(err) != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // ensureNFSSecurityGroup returns the ID of the tagged security group with the
 // given name, creating it if absent, and authorizes NFS ingress from cidr.
 // Both steps tolerate resources left behind by an interrupted run. An
@@ -685,7 +704,7 @@ func isIAMPropagationError(err error) bool {
 // isNotFound recognizes the AWS absence errors used by the helper's services.
 func isNotFound(err error) bool {
 	var apiErr smithy.APIError
-	return errors.As(err, &apiErr) && (apiErr.ErrorCode() == "NoSuchBucket" || apiErr.ErrorCode() == "NoSuchEntity" || apiErr.ErrorCode() == "NotFound" || apiErr.ErrorCode() == "ResourceNotFoundException" || apiErr.ErrorCode() == "InvalidGroup.NotFound" || apiErr.ErrorCode() == "FileSystemNotFound")
+	return errors.As(err, &apiErr) && (apiErr.ErrorCode() == "NoSuchBucket" || apiErr.ErrorCode() == "NoSuchEntity" || apiErr.ErrorCode() == "NotFound" || apiErr.ErrorCode() == "ResourceNotFoundException" || apiErr.ErrorCode() == "InvalidGroup.NotFound" || apiErr.ErrorCode() == "FileSystemNotFound" || apiErr.ErrorCode() == "AccessPointNotFound" || apiErr.ErrorCode() == "MountTargetNotFound")
 }
 
 // volumeNameOf extracts the volume label from a resource name of the form
@@ -718,6 +737,6 @@ func logVolumeEntries(logf func(string, ...any), entries []volumeEntry) {
 		return
 	}
 	for _, entry := range entries {
-		logf("volume %q file system %q: status=%s", entry.label, entry.id, entry.state)
+		logf("volume %q file system %q: status=%s", volumeLabel(entry.label), entry.id, entry.state)
 	}
 }

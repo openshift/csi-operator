@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3files"
 	s3filestypes "github.com/aws/aws-sdk-go-v2/service/s3files/types"
@@ -60,16 +59,12 @@ func (c *s3FilesCreator) Init(ctx context.Context, kubeConfig *rest.Config, opts
 // AWS infrastructure, integrating it with the cluster, or both (the
 // default).
 func (c *s3FilesCreator) Create(ctx context.Context, singleZone string) error {
-	nodes, err := c.listNodes(ctx)
-	if err != nil {
-		return err
-	}
-	network, err := discoverNetwork(ctx, c.ec2, nodes, singleZone)
-	if err != nil {
-		return err
-	}
 	switch c.stage {
 	case "", StageAll:
+		network, err := c.discoverClusterNetwork(ctx, singleZone)
+		if err != nil {
+			return err
+		}
 		// Grant permissions before provisioning: the grants depend only on
 		// names and cluster state, and a credentials failure should abort
 		// before anything is provisioned.
@@ -82,20 +77,53 @@ func (c *s3FilesCreator) Create(ctx context.Context, singleZone string) error {
 		}
 		return c.writeManifests(fsID)
 	case StageProvision:
-		_, err := c.provision(ctx, network)
-		return err
-	case StageIntegrate:
-		fsID, err := c.existingFileSystemID(ctx)
+		network, err := c.discoverClusterNetwork(ctx, singleZone)
 		if err != nil {
 			return err
 		}
-		if err := c.grantClusterAccess(ctx, network); err != nil {
-			return err
-		}
-		return c.writeManifests(fsID)
+		_, err = c.provision(ctx, network)
+		return err
+	case StageIntegrate:
+		return c.integrate(ctx)
 	default:
 		return fmt.Errorf("invalid stage %q", c.stage)
 	}
+}
+
+// discoverClusterNetwork discovers the network of the cluster's nodes, with
+// the subnets restricted to singleZone when it is not empty.
+func (c *s3FilesCreator) discoverClusterNetwork(ctx context.Context, singleZone string) (*networkInfo, error) {
+	nodes, err := c.listNodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return discoverNetwork(ctx, c.ec2, nodes, singleZone)
+}
+
+// integrate connects an already provisioned volume with the cluster: it
+// grants the node and driver identities their permissions and writes the
+// StorageClass and test manifest. It creates no AWS resources, and the zone
+// selection of the provisioning stage does not apply to it.
+func (c *s3FilesCreator) integrate(ctx context.Context) error {
+	fsID, err := c.existingFileSystemID(ctx)
+	if err != nil {
+		return err
+	}
+	if err := c.verifyProvisioned(ctx, fsID); err != nil {
+		return err
+	}
+	// Instance roles are needed only for grants, so nodes are not even
+	// discovered when permissions are managed out of band.
+	var network *networkInfo
+	if !c.skipPermissions {
+		if network, err = c.discoverClusterNetwork(ctx, ""); err != nil {
+			return err
+		}
+	}
+	if err := c.grantClusterAccess(ctx, network); err != nil {
+		return err
+	}
+	return c.writeManifests(fsID)
 }
 
 // grantClusterAccess grants the cluster's node and driver identities access
@@ -154,6 +182,33 @@ func (c *s3FilesCreator) existingFileSystemID(ctx context.Context) (string, erro
 	return ids[0], nil
 }
 
+// verifyProvisioned fails unless the file system and all of its mount
+// targets are available, so that integration never publishes a StorageClass
+// for a volume that cannot be mounted, for example after an interrupted
+// provisioning run.
+func (c *s3FilesCreator) verifyProvisioned(ctx context.Context, fsID string) error {
+	fileSystem, err := c.s3files.GetFileSystem(ctx, &s3files.GetFileSystemInput{FileSystemId: aws.String(fsID)})
+	if err != nil {
+		return fmt.Errorf("get S3 Files file system %s: %w", fsID, err)
+	}
+	if fileSystem.Status != s3filestypes.LifeCycleStateAvailable {
+		return fmt.Errorf("file system %q of volume %q is %s, not available; rerun with --stage provision", fsID, volumeLabel(c.volumeName), fileSystem.Status)
+	}
+	targets, err := c.listMountTargets(ctx, fsID)
+	if err != nil {
+		return err
+	}
+	if len(targets) == 0 {
+		return fmt.Errorf("file system %q of volume %q has no mount targets; rerun with --stage provision", fsID, volumeLabel(c.volumeName))
+	}
+	for _, target := range targets {
+		if target.Status != s3filestypes.LifeCycleStateAvailable {
+			return fmt.Errorf("mount target %q of file system %q is %s, not available; rerun with --stage provision", aws.ToString(target.MountTargetId), fsID, target.Status)
+		}
+	}
+	return nil
+}
+
 // writeManifests writes the StorageClass and CSI test manifest of the
 // volume.
 func (c *s3FilesCreator) writeManifests(fsID string) error {
@@ -188,15 +243,17 @@ func (c *s3FilesCreator) Delete(ctx context.Context, force bool) error {
 		}
 	}
 	c.logf("deleting security group %q", c.securityGroupName())
-	if err := c.deleteSecurityGroup(ctx); err != nil {
+	if err := deleteOwnedSecurityGroups(ctx, c.ec2, c.securityGroupName(), clusterTag(c.infraName)); err != nil {
 		return err
 	}
-	remaining, err := c.listOwnedFileSystems(ctx, "")
+	// The bucket is emptied only when no file system at all uses it, whether
+	// it belongs to another volume or was not created by this tool.
+	inUse, err := c.bucketInUse(ctx)
 	if err != nil {
 		return err
 	}
-	if len(remaining) > 0 {
-		c.logf("keeping shared resources of bucket %q: file systems of other volumes remain", c.bucketName())
+	if inUse {
+		c.logf("keeping shared resources of bucket %q: file systems still use it", c.bucketName())
 		return nil
 	}
 	return c.destroy(ctx)
@@ -265,6 +322,16 @@ func (c *s3FilesCreator) storageClassName() string {
 	return s3filesStorageClassName + volumeSuffix(c.volumeName)
 }
 
+// volumePrefix returns the bucket key prefix that scopes this volume's file
+// system. The default volume's prefix cannot collide with a named volume's,
+// because volume names contain no underscores.
+func (c *s3FilesCreator) volumePrefix() string {
+	if c.volumeName == "" {
+		return "volumes/_default/"
+	}
+	return "volumes/" + c.volumeName + "/"
+}
+
 // createFileSystem reuses an owned file system or creates one with bounded IAM propagation retries.
 func (c *s3FilesCreator) createFileSystem(ctx context.Context, roleARN string) (string, error) {
 	ids, err := c.listFileSystemIDs(ctx)
@@ -275,10 +342,13 @@ func (c *s3FilesCreator) createFileSystem(ctx context.Context, roleARN string) (
 		c.logf("reusing existing file system %q", ids[0])
 		return ids[0], c.waitForFileSystem(ctx, ids[0], s3filestypes.LifeCycleStateAvailable)
 	}
-	// The bucket is unique to this helper invocation. Reusing an existing file
-	// system makes retries safe while preserving cleanup's scoped lookup.
+	// Reusing an existing file system makes retries safe while preserving
+	// cleanup's scoped lookup. A new file system is limited to this volume's
+	// key prefix because every volume of the cluster shares the bucket;
+	// without it, the same path in two volumes would be one S3 object.
+	// Existing file systems keep the scope they were created with.
 	input := &s3files.CreateFileSystemInput{
-		Bucket: aws.String(bucketARN(c.bucketName())), RoleArn: aws.String(roleARN), ClientToken: aws.String(c.infraName + "-s3files" + volumeSuffix(c.volumeName)), AcceptBucketWarning: aws.Bool(true),
+		Bucket: aws.String(bucketARN(c.bucketName())), Prefix: aws.String(c.volumePrefix()), RoleArn: aws.String(roleARN), ClientToken: aws.String(c.infraName + "-s3files" + volumeSuffix(c.volumeName)), AcceptBucketWarning: aws.Bool(true),
 		Tags: []s3filestypes.Tag{{Key: aws.String("Name"), Value: aws.String(c.fileSystemName())}, {Key: aws.String(fmt.Sprintf(clusterTagFormat, c.infraName)), Value: aws.String("owned")}},
 	}
 	var result *s3files.CreateFileSystemOutput
@@ -406,7 +476,7 @@ func (c *s3FilesCreator) deleteFileSystem(ctx context.Context, fsID string) erro
 		return err
 	}
 	for _, point := range accessPoints {
-		if _, err := c.s3files.DeleteAccessPoint(ctx, &s3files.DeleteAccessPointInput{AccessPointId: point.AccessPointId}); err != nil {
+		if _, err := c.s3files.DeleteAccessPoint(ctx, &s3files.DeleteAccessPointInput{AccessPointId: point.AccessPointId}); skipNotFound(err) != nil {
 			return err
 		}
 	}
@@ -415,7 +485,7 @@ func (c *s3FilesCreator) deleteFileSystem(ctx context.Context, fsID string) erro
 		return err
 	}
 	for _, target := range targets {
-		if _, err := c.s3files.DeleteMountTarget(ctx, &s3files.DeleteMountTargetInput{MountTargetId: target.MountTargetId}); err != nil {
+		if _, err := c.s3files.DeleteMountTarget(ctx, &s3files.DeleteMountTargetInput{MountTargetId: target.MountTargetId}); skipNotFound(err) != nil {
 			return err
 		}
 	}
@@ -450,23 +520,6 @@ func (c *s3FilesCreator) waitForMountTargetsDeleted(ctx context.Context, fsID st
 		}
 		return len(targets) == 0, nil
 	})
-}
-
-// deleteSecurityGroup removes the volume's owned security group if it exists.
-// Groups without the ownership tag are left untouched.
-func (c *s3FilesCreator) deleteSecurityGroup(ctx context.Context) error {
-	groups, err := describeOwnedSecurityGroups(ctx, c.ec2, c.securityGroupName(), clusterTag(c.infraName))
-	if err != nil {
-		return err
-	}
-	if len(groups) == 0 {
-		return nil
-	}
-	_, err = c.ec2.DeleteSecurityGroup(ctx, &ec2.DeleteSecurityGroupInput{GroupId: groups[0].GroupId})
-	if isNotFound(err) {
-		return nil
-	}
-	return err
 }
 
 // statusFileSystemEndpoints reports mount targets and access points for a file system.

@@ -7,6 +7,9 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -206,6 +209,42 @@ func TestCreateFileSystemRetry(t *testing.T) {
 	}
 }
 
+// TestDriverIdentities verifies which driver secrets are mandatory: granting
+// needs the controller identity, while revoking tolerates driver secrets that
+// no longer exist so teardown can finish.
+func TestDriverIdentities(t *testing.T) {
+	stsSecret := map[string][]byte{"credentials": []byte("[default]\nrole_arn = arn:aws:iam::123456789012:role/controller-role\nweb_identity_token_file = /token\n")}
+	for _, test := range []struct {
+		name              string
+		secrets           map[string]map[string][]byte
+		requireController bool
+		wantErr           bool
+		wantKinds         []string
+	}{
+		{name: "revoke without any driver secret", secrets: nil, requireController: false, wantKinds: nil},
+		{name: "grant without controller secret fails", secrets: nil, requireController: true, wantErr: true},
+		{name: "grant with controller only", secrets: map[string]map[string][]byte{"aws-efs-cloud-credentials": stsSecret}, requireController: true, wantKinds: []string{"controller"}},
+		{name: "revoke with controller only", secrets: map[string]map[string][]byte{"aws-efs-cloud-credentials": stsSecret}, requireController: false, wantKinds: []string{"controller"}},
+		{name: "revoke with node only", secrets: map[string]map[string][]byte{"node-aws-efs-cloud-credentials": stsSecret}, requireController: false, wantKinds: []string{"node"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			infra := &s3FilesInfra{genericCreator: &genericCreator{infraName: "test", kube: secretKubeClient(t, test.secrets), iam: iam.NewFromConfig(reviewConfig(t))}}
+			got, err := infra.driverIdentities(context.Background(), test.requireController)
+			if (err != nil) != test.wantErr {
+				t.Fatalf("driverIdentities() error = %v, want error %v", err, test.wantErr)
+			}
+			var kinds []string
+			for kind := range got {
+				kinds = append(kinds, kind)
+			}
+			slices.Sort(kinds)
+			if !slices.Equal(kinds, test.wantKinds) {
+				t.Fatalf("driverIdentities() kinds = %v, want %v", kinds, test.wantKinds)
+			}
+		})
+	}
+}
+
 // TestGrantClusterAccessSkipped verifies that skipPermissions performs no API
 // calls at all: the review server fails on any request.
 func TestGrantClusterAccessSkipped(t *testing.T) {
@@ -240,6 +279,135 @@ func TestGrantPermissionsSkipsExistingGrants(t *testing.T) {
 	}
 }
 
+const testFileSystemARN = "arn:aws:s3files:us-east-1:123456789012:file-system/fs-1"
+
+// s3FilesInfraWith returns an infra whose S3 Files client is served by the
+// scripted responses; it has no kube or EC2 client, so any use of them panics.
+func s3FilesInfraWith(t *testing.T, responses ...reviewResponse) *s3FilesInfra {
+	t.Helper()
+	return &s3FilesInfra{genericCreator: &genericCreator{infraName: "test"}, s3files: s3files.NewFromConfig(reviewConfig(t, responses...))}
+}
+
+// TestBucketInUse verifies that every file system that is not deleted keeps
+// the shared bucket alive, including file systems this tool does not own.
+func TestBucketInUse(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		body string
+		want bool
+	}{
+		{name: "no file systems", body: `{"fileSystems":[]}`, want: false},
+		{name: "only deleted", body: `{"fileSystems":[{"fileSystemId":"fs-1","status":"deleted"}]}`, want: false},
+		{name: "unowned available", body: `{"fileSystems":[{"fileSystemId":"fs-1","status":"available"}]}`, want: true},
+		{name: "deleting", body: `{"fileSystems":[{"fileSystemId":"fs-1","status":"deleting"}]}`, want: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			infra := s3FilesInfraWith(t, reviewResponse{operation: "GET /file-systems", status: 200, body: test.body})
+			got, err := infra.bucketInUse(context.Background())
+			if err != nil || got != test.want {
+				t.Fatalf("bucketInUse() = %v, %v, want %v", got, err, test.want)
+			}
+		})
+	}
+}
+
+// TestListOwnedFileSystemsSkipsDeleted verifies that deleted file systems that
+// are still listed are ignored without resolving their tags; the scripted
+// server fails on any further request.
+func TestListOwnedFileSystemsSkipsDeleted(t *testing.T) {
+	infra := s3FilesInfraWith(t, reviewResponse{operation: "GET /file-systems", status: 200, body: `{"fileSystems":[{"fileSystemId":"fs-1","fileSystemArn":"` + testFileSystemARN + `","status":"deleted"}]}`})
+	got, err := infra.listOwnedFileSystems(context.Background(), "")
+	if err != nil || len(got) != 0 {
+		t.Fatalf("listOwnedFileSystems() = %v, %v, want no file systems", got, err)
+	}
+}
+
+// TestVerifyProvisioned verifies that integration refuses incomplete volumes.
+func TestVerifyProvisioned(t *testing.T) {
+	available := reviewResponse{operation: "GET /file-systems/fs-1", status: 200, body: `{"status":"available"}`}
+	for _, test := range []struct {
+		name      string
+		responses []reviewResponse
+		want      string
+	}{
+		{name: "file system creating", responses: []reviewResponse{{operation: "GET /file-systems/fs-1", status: 200, body: `{"status":"creating"}`}}, want: "not available"},
+		{name: "no mount targets", responses: []reviewResponse{available, {operation: "GET /mount-targets", status: 200, body: `{"mountTargets":[]}`}}, want: "has no mount targets"},
+		{name: "mount target creating", responses: []reviewResponse{available, {operation: "GET /mount-targets", status: 200, body: `{"mountTargets":[{"mountTargetId":"mt-1","status":"creating"}]}`}}, want: "not available"},
+		{name: "ready", responses: []reviewResponse{available, {operation: "GET /mount-targets", status: 200, body: `{"mountTargets":[{"mountTargetId":"mt-1","status":"available"}]}`}}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := &s3FilesCreator{s3FilesInfra: s3FilesInfraWith(t, test.responses...)}
+			err := c.verifyProvisioned(context.Background(), "fs-1")
+			if test.want == "" && err != nil {
+				t.Fatalf("verifyProvisioned() = %v, want ready", err)
+			}
+			if test.want != "" && (err == nil || !strings.Contains(err.Error(), test.want) || !strings.Contains(err.Error(), "--stage provision")) {
+				t.Fatalf("verifyProvisioned() = %v, want error containing %q and the provision hint", err, test.want)
+			}
+		})
+	}
+}
+
+// TestIntegrateSkippingPermissionsNeedsNoClusterDiscovery verifies that the
+// integrate stage with out-of-band permissions neither discovers nodes nor
+// touches EC2 or IAM: the creator has no kube, EC2 or IAM client, so any such
+// call would panic. It must only verify the volume and write the manifests.
+func TestIntegrateSkippingPermissionsNeedsNoClusterDiscovery(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv(storageClassLocation, filepath.Join(dir, "sc.yaml"))
+	t.Setenv(manifestLocation, filepath.Join(dir, "manifest.yaml"))
+	infra := s3FilesInfraWith(t,
+		reviewResponse{operation: "GET /file-systems", status: 200, body: `{"fileSystems":[{"fileSystemId":"fs-1","fileSystemArn":"` + testFileSystemARN + `","status":"available"}]}`},
+		reviewResponse{operation: "GET /resource-tags/" + testFileSystemARN, status: 200, body: `{"tags":[{"key":"Name","value":"test-s3files"},{"key":"kubernetes.io/cluster/test","value":"owned"}]}`},
+		reviewResponse{operation: "GET /file-systems/fs-1", status: 200, body: `{"status":"available"}`},
+		reviewResponse{operation: "GET /mount-targets", status: 200, body: `{"mountTargets":[{"mountTargetId":"mt-1","status":"available"}]}`},
+	)
+	infra.skipPermissions = true
+	c := &s3FilesCreator{s3FilesInfra: infra, stage: StageIntegrate}
+	if err := c.Create(context.Background(), "us-east-1a"); err != nil {
+		t.Fatalf("Create(integrate, skip permissions) = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "sc.yaml")); err != nil {
+		t.Fatalf("StorageClass was not written: %v", err)
+	}
+}
+
+// TestDeleteOwnedSecurityGroups verifies that every owned group is deleted.
+func TestDeleteOwnedSecurityGroups(t *testing.T) {
+	deleted := "<DeleteSecurityGroupResponse><return>true</return></DeleteSecurityGroupResponse>"
+	twoOwned := "<DescribeSecurityGroupsResponse><securityGroupInfo><item><groupId>sg-1</groupId></item><item><groupId>sg-2</groupId></item></securityGroupInfo></DescribeSecurityGroupsResponse>"
+	var got []string
+	record := func(req *http.Request) { got = append(got, requestForm(t, req).Get("GroupId")) }
+	cfg := reviewConfig(t,
+		reviewResponse{operation: "DescribeSecurityGroups", status: 200, body: twoOwned},
+		reviewResponse{operation: "DeleteSecurityGroup", status: 200, body: deleted, check: record},
+		reviewResponse{operation: "DeleteSecurityGroup", status: 200, body: deleted, check: record},
+	)
+	if err := deleteOwnedSecurityGroups(context.Background(), ec2.NewFromConfig(cfg), "test-sg", "kubernetes.io/cluster/test"); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0] != "sg-1" || got[1] != "sg-2" {
+		t.Fatalf("deleted groups = %v, want [sg-1 sg-2]", got)
+	}
+}
+
+// requestForm decodes the form body of an AWS query request, failing the test
+// on any decoding error so assertions never run against partial values.
+func requestForm(t *testing.T, req *http.Request) url.Values {
+	t.Helper()
+	body, err := io.ReadAll(req.Body)
+	if err != nil {
+		t.Errorf("read request body: %v", err)
+		return nil
+	}
+	values, err := url.ParseQuery(string(body))
+	if err != nil {
+		t.Errorf("parse request body %q: %v", body, err)
+		return nil
+	}
+	return values
+}
+
 // TestSecurityGroupIngress verifies tagging, ingress repair and ownership
 // handling on repeated creates.
 func TestSecurityGroupIngress(t *testing.T) {
@@ -247,10 +415,9 @@ func TestSecurityGroupIngress(t *testing.T) {
 	owned := "<DescribeSecurityGroupsResponse><securityGroupInfo><item><groupId>sg-test</groupId><tagSet><item><key>kubernetes.io/cluster/test</key><value>owned</value></item></tagSet></item></securityGroupInfo></DescribeSecurityGroupsResponse>"
 	unowned := "<DescribeSecurityGroupsResponse><securityGroupInfo><item><groupId>sg-test</groupId></item></securityGroupInfo></DescribeSecurityGroupsResponse>"
 	authorize := reviewResponse{operation: "AuthorizeSecurityGroupIngress", status: 400, body: "<Response><Errors><Error><Code>InvalidPermission.Duplicate</Code><Message>exists</Message></Error></Errors></Response>", check: func(req *http.Request) {
-		body, _ := io.ReadAll(req.Body)
-		values, _ := url.ParseQuery(string(body))
+		values := requestForm(t, req)
 		if values.Get("GroupId") != "sg-test" || values.Get("IpPermissions.1.FromPort") != "2049" || values.Get("IpPermissions.1.IpRanges.1.CidrIp") != "10.0.0.0/16" {
-			t.Errorf("incorrect ingress: %s", body)
+			t.Errorf("incorrect ingress: %v", values)
 		}
 	}}
 
@@ -258,10 +425,9 @@ func TestSecurityGroupIngress(t *testing.T) {
 		cfg := reviewConfig(t,
 			reviewResponse{operation: "DescribeSecurityGroups", status: 200, body: absent},
 			reviewResponse{operation: "CreateSecurityGroup", status: 200, body: "<CreateSecurityGroupResponse><groupId>sg-test</groupId></CreateSecurityGroupResponse>", check: func(req *http.Request) {
-				body, _ := io.ReadAll(req.Body)
-				values, _ := url.ParseQuery(string(body))
+				values := requestForm(t, req)
 				if values.Get("TagSpecification.1.ResourceType") != "security-group" || values.Get("TagSpecification.1.Tag.1.Key") != "Name" || values.Get("TagSpecification.1.Tag.2.Key") != "kubernetes.io/cluster/test" {
-					t.Errorf("missing creation tags: %s", body)
+					t.Errorf("missing creation tags: %v", values)
 				}
 			}},
 			authorize,

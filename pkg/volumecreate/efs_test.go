@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -164,6 +165,58 @@ func TestHasEFSTag(t *testing.T) {
 func TestClusterTag(t *testing.T) {
 	if got, want := clusterTag("test-cluster"), "kubernetes.io/cluster/test-cluster"; got != want {
 		t.Fatalf("clusterTag() = %q, want %q", got, want)
+	}
+}
+
+func TestCheckTopology(t *testing.T) {
+	regional := efstypes.FileSystemDescription{FileSystemId: aws.String("fs-1")}
+	oneZone := efstypes.FileSystemDescription{FileSystemId: aws.String("fs-2"), AvailabilityZoneName: aws.String("us-east-1a")}
+	for _, test := range []struct {
+		name string
+		fs   efstypes.FileSystemDescription
+		zone string
+		want string
+	}{
+		{name: "regional for regional", fs: regional},
+		{name: "one zone for same zone", fs: oneZone, zone: "us-east-1a"},
+		{name: "one zone for all zones", fs: oneZone, want: "one zone us-east-1a, but regional was requested"},
+		{name: "one zone for other zone", fs: oneZone, zone: "us-east-1b", want: "one zone us-east-1a, but one zone us-east-1b was requested"},
+		{name: "regional for one zone", fs: regional, zone: "us-east-1a", want: "regional, but one zone us-east-1a was requested"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			err := checkTopology(test.fs, test.zone)
+			if test.want == "" && err != nil {
+				t.Fatalf("checkTopology() = %v, want reuse", err)
+			}
+			if test.want != "" && (err == nil || !strings.Contains(err.Error(), test.want)) {
+				t.Fatalf("checkTopology() = %v, want error containing %q", err, test.want)
+			}
+		})
+	}
+}
+
+// TestEFSCreateMountTargetsIgnoresDeletingTargets verifies that a mount target
+// that is being deleted does not count as serving its subnet, while an
+// available one does; the scripted server fails on unexpected requests.
+func TestEFSCreateMountTargetsIgnoresDeletingTargets(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		state string
+		want  bool
+	}{
+		{name: "deleting target is replaced", state: "deleting", want: true},
+		{name: "available target is reused", state: "available", want: false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			responses := []reviewResponse{{operation: "GET /2015-02-01/mount-targets", status: 200, body: `{"MountTargets":[{"MountTargetId":"fsmt-1","SubnetId":"subnet-a","FileSystemId":"fs-1","LifeCycleState":"` + test.state + `"}]}`}}
+			if test.want {
+				responses = append(responses, reviewResponse{operation: "POST /2015-02-01/mount-targets", status: 200, body: `{"MountTargetId":"fsmt-2"}`})
+			}
+			c := &efsCreator{genericCreator: &genericCreator{infraName: "test"}, efs: awsefs.NewFromConfig(reviewConfig(t, responses...))}
+			if err := c.createMountTargets(context.Background(), "fs-1", "sg-1", []string{"subnet-a"}); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 

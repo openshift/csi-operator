@@ -20,7 +20,7 @@ Lifecycle Manager (OLM).
 `cmd/volume-create` is a CLI that provisions AWS EFS and S3 Files test
 volumes (including parallel named volumes per cluster) and generates the
 StorageClass and test manifests consumed by CSI driver e2e tests. See [its
-README](cmd/volume-create/README.md).
+README](doc/volume-create/README.md).
 
 ## Automatic generation of CSI driver assets
 
@@ -90,4 +90,4 @@ This updates the package versions in `config/aws-efs/manifests/aws-efs-csi-drive
 
 ## Migrating an existing operator
 
-If you are looking to migrate an existing CSI Driver operator to the combined `csi-operator` operator, refer to [the docs](docs/migrating-operators.md)
+If you are looking to migrate an existing CSI Driver operator to the combined `csi-operator` operator, refer to [the docs](doc/migrating-operators.md)

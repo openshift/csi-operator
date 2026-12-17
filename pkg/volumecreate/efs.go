@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	awsefs "github.com/aws/aws-sdk-go-v2/service/efs"
 	efstypes "github.com/aws/aws-sdk-go-v2/service/efs/types"
 	corev1 "k8s.io/api/core/v1"
@@ -102,7 +101,7 @@ func (c *efsCreator) Delete(ctx context.Context, force bool) error {
 		}
 	}
 	c.logf("deleting security group %q", c.securityGroupName())
-	return c.deleteSecurityGroup(ctx)
+	return deleteOwnedSecurityGroups(ctx, c.ec2, c.securityGroupName(), c.clusterTag())
 }
 
 // List reports the volumes that exist in this cluster.
@@ -182,7 +181,7 @@ func (c *efsCreator) clusterTag() string {
 
 // logf logs with a prefix identifying the service.
 func (c *efsCreator) logf(format string, args ...any) {
-	klog.Infof("EFS: "+format, args...)
+	klog.InfofDepth(1, "EFS: "+format, args...)
 }
 
 // createSecurityGroup ensures a tagged security group with NFS ingress from
@@ -198,6 +197,9 @@ func (c *efsCreator) createFileSystem(ctx context.Context, singleZone string) (s
 	}
 	if len(existing) > 0 {
 		id := aws.ToString(existing[0].FileSystemId)
+		if err := checkTopology(existing[0], singleZone); err != nil {
+			return "", err
+		}
 		c.logf("reusing existing file system %q", id)
 		if err := c.waitForFileSystem(ctx, id); err != nil {
 			return id, err
@@ -229,6 +231,11 @@ func (c *efsCreator) createMountTargets(ctx context.Context, fsID, groupID strin
 	}
 	seen := sets.New[string]()
 	for _, target := range result.MountTargets {
+		// A target that is being deleted does not serve its subnet; counting
+		// it would skip creation and still report success.
+		if target.LifeCycleState == efstypes.LifeCycleStateDeleting || target.LifeCycleState == efstypes.LifeCycleStateDeleted {
+			continue
+		}
 		seen.Insert(aws.ToString(target.SubnetId))
 	}
 	for _, subnet := range subnets {
@@ -286,6 +293,9 @@ func (c *efsCreator) listOwnedFileSystems(ctx context.Context, name string) ([]e
 			return nil, fmt.Errorf("describe EFS file systems: %w", err)
 		}
 		for _, fs := range result.FileSystems {
+			if fs.LifeCycleState == efstypes.LifeCycleStateDeleted {
+				continue
+			}
 			if (name == "" || aws.ToString(fs.Name) == name) && hasEFSTag(fs.Tags, c.clusterTag(), "owned") {
 				systems = append(systems, fs)
 			}
@@ -328,7 +338,7 @@ func (c *efsCreator) deleteFileSystem(ctx context.Context, fsID string) error {
 		return err
 	}
 	for _, point := range points {
-		if _, err := c.efs.DeleteAccessPoint(ctx, &awsefs.DeleteAccessPointInput{AccessPointId: point.AccessPointId}); err != nil {
+		if _, err := c.efs.DeleteAccessPoint(ctx, &awsefs.DeleteAccessPointInput{AccessPointId: point.AccessPointId}); skipNotFound(err) != nil {
 			return err
 		}
 	}
@@ -337,7 +347,7 @@ func (c *efsCreator) deleteFileSystem(ctx context.Context, fsID string) error {
 		return err
 	}
 	for _, target := range targets {
-		if _, err := c.efs.DeleteMountTarget(ctx, &awsefs.DeleteMountTargetInput{MountTargetId: target.MountTargetId}); err != nil {
+		if _, err := c.efs.DeleteMountTarget(ctx, &awsefs.DeleteMountTargetInput{MountTargetId: target.MountTargetId}); skipNotFound(err) != nil {
 			return err
 		}
 	}
@@ -380,23 +390,6 @@ func (c *efsCreator) waitForMountTargetsDeleted(ctx context.Context, fsID string
 	})
 }
 
-// deleteSecurityGroup removes the volume's owned security group if it exists.
-// Groups without the ownership tag are left untouched.
-func (c *efsCreator) deleteSecurityGroup(ctx context.Context) error {
-	groups, err := describeOwnedSecurityGroups(ctx, c.ec2, c.securityGroupName(), c.clusterTag())
-	if err != nil {
-		return err
-	}
-	if len(groups) == 0 {
-		return nil
-	}
-	_, err = c.ec2.DeleteSecurityGroup(ctx, &ec2.DeleteSecurityGroupInput{GroupId: groups[0].GroupId})
-	if isNotFound(err) {
-		return nil
-	}
-	return err
-}
-
 // listAccessPoints lists every page of access points of a file system.
 func (c *efsCreator) listAccessPoints(ctx context.Context, fsID string) ([]efstypes.AccessPointDescription, error) {
 	var points []efstypes.AccessPointDescription
@@ -423,6 +416,23 @@ func (c *efsCreator) listMountTargets(ctx context.Context, fsID string) ([]efsty
 		targets = append(targets, result.MountTargets...)
 	}
 	return targets, nil
+}
+
+// checkTopology fails when an existing file system cannot serve the requested
+// topology: a One Zone file system accepts mount targets only in its own zone,
+// so reusing it for another zone, or for all zones, would fail later.
+func checkTopology(fs efstypes.FileSystemDescription, singleZone string) error {
+	existing := aws.ToString(fs.AvailabilityZoneName)
+	if existing == singleZone {
+		return nil
+	}
+	describe := func(zone string) string {
+		if zone == "" {
+			return "regional"
+		}
+		return "one zone " + zone
+	}
+	return fmt.Errorf("existing file system %q is %s, but %s was requested; delete the volume or use matching --single-zone", aws.ToString(fs.FileSystemId), describe(existing), describe(singleZone))
 }
 
 func hasEFSTag(tags []efstypes.Tag, key, value string) bool {

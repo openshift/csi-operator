@@ -183,7 +183,7 @@ func newStatusCommand(description string, creator volumecreate.Creator, useLocal
 // per-volume resource names are derived from, not a full resource name.
 const volumeNameFlagDescription = "Short label identifying the test volume to manage. Resource and StorageClass names are derived from the cluster's infrastructure name plus this label, not used verbatim; unset selects the cluster's default volume."
 
-const skipPermissionsFlagDescription = "Leave all IAM permission changes to out-of-band management, for example ccoctl on STS clusters whose driver roles already carry the required permissions as inline policies. The driver identities must then also cover direct S3 reads of the test bucket."
+const skipPermissionsFlagDescription = "Skip granting and revoking the permissions of the node instance roles and the CSI driver identities, which are managed out of band, for example by ccoctl on STS clusters whose driver roles already carry them as inline policies. The helper role and its bucket policy are still managed. The driver identities must also allow direct S3 reads of the test bucket."
 
 const stageFlagDescription = `Select which part of the creation runs: "provision" creates only the AWS infrastructure (bucket, helper role, file system, security group, mount targets), "integrate" only grants the cluster access and writes the StorageClass and test manifest, "all" (the default) does both. The integrate stage requires an already provisioned volume.`
 

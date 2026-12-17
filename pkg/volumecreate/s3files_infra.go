@@ -64,7 +64,7 @@ type s3FilesInfra struct {
 
 // logf logs with a prefix identifying the service.
 func (i *s3FilesInfra) logf(format string, args ...any) {
-	klog.Infof("S3 Files: "+format, args...)
+	klog.InfofDepth(1, "S3 Files: "+format, args...)
 }
 
 // ensure makes the shared bucket and the helper IAM role exist, returning the
@@ -175,6 +175,11 @@ func (i *s3FilesInfra) listOwnedFileSystems(ctx context.Context, name string) ([
 			return nil, fmt.Errorf("list S3 Files file systems: %w", err)
 		}
 		for _, fs := range result.FileSystems {
+			// Deleted file systems can still be listed for a while; they are
+			// gone as far as ownership and cleanup decisions are concerned.
+			if fs.Status == s3filestypes.LifeCycleStateDeleted {
+				continue
+			}
 			fsName, owned, err := i.ownedFileSystemName(ctx, aws.ToString(fs.FileSystemArn), name)
 			if err != nil {
 				return nil, err
@@ -185,6 +190,27 @@ func (i *s3FilesInfra) listOwnedFileSystems(ctx context.Context, name string) ([
 		}
 	}
 	return fileSystems, nil
+}
+
+// bucketInUse reports whether any file system still uses the shared bucket,
+// regardless of who created it. File systems that are already deleted do not
+// count. Unlike the ownership-filtered listing, this decides whether the
+// bucket may be emptied, so it must not overlook file systems the tool did
+// not create.
+func (i *s3FilesInfra) bucketInUse(ctx context.Context) (bool, error) {
+	paginator := s3files.NewListFileSystemsPaginator(i.s3files, &s3files.ListFileSystemsInput{Bucket: aws.String(bucketARN(i.bucketName()))})
+	for paginator.HasMorePages() {
+		result, err := paginator.NextPage(ctx)
+		if err != nil {
+			return false, fmt.Errorf("list S3 Files file systems: %w", err)
+		}
+		for _, fs := range result.FileSystems {
+			if fs.Status != s3filestypes.LifeCycleStateDeleted {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 // ownedFileSystemName checks all tag pages for this cluster's ownership tag
@@ -273,17 +299,9 @@ func (i *s3FilesInfra) grantPermissions(ctx context.Context, instanceRoles []str
 	if err != nil {
 		return err
 	}
-	controller, err := i.identityForSecret(ctx, "aws-efs-cloud-credentials")
+	identities, err := i.driverIdentities(ctx, true)
 	if err != nil {
 		return err
-	}
-	node, nodeFound, err := i.optionalIdentity(ctx, "node-aws-efs-cloud-credentials")
-	if err != nil {
-		return err
-	}
-	identities := map[string]iamIdentity{"controller": controller}
-	if nodeFound {
-		identities["node"] = node
 	}
 	for _, role := range instanceRoles {
 		if err := i.grantIdentity(ctx, iamIdentity{role: true, name: role}, managedPolicies["instance"], string(policy)); err != nil {
@@ -326,6 +344,39 @@ func (i *s3FilesInfra) grantIdentity(ctx context.Context, identity iamIdentity, 
 	return nil
 }
 
+// driverIdentities resolves the CSI driver identities that receive S3 Files
+// permissions, keyed by their managedPolicies kind. The node identity is
+// optional: STS clusters project its secret only when NODE_ROLEARN is
+// configured. The controller identity is required when granting, but not
+// when revoking: once the driver's secret is gone, there is nothing left to
+// revoke through the tool, and teardown must still be able to finish.
+func (i *s3FilesInfra) driverIdentities(ctx context.Context, requireController bool) (map[string]iamIdentity, error) {
+	identities := map[string]iamIdentity{}
+	if requireController {
+		controller, err := i.identityForSecret(ctx, "aws-efs-cloud-credentials")
+		if err != nil {
+			return nil, err
+		}
+		identities["controller"] = controller
+	} else {
+		controller, found, err := i.optionalIdentity(ctx, "aws-efs-cloud-credentials")
+		if err != nil {
+			return nil, err
+		}
+		if found {
+			identities["controller"] = controller
+		}
+	}
+	node, found, err := i.optionalIdentity(ctx, "node-aws-efs-cloud-credentials")
+	if err != nil {
+		return nil, err
+	}
+	if found {
+		identities["node"] = node
+	}
+	return identities, nil
+}
+
 // optionalIdentity resolves an identity from a credential secret, reporting
 // an absent secret as found=false instead of an error.
 func (i *s3FilesInfra) optionalIdentity(ctx context.Context, name string) (iamIdentity, bool, error) {
@@ -358,17 +409,11 @@ func (i *s3FilesInfra) revokePermissions(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	controller, err := i.identityForSecret(ctx, "aws-efs-cloud-credentials")
+	// A driver whose credential secret is gone has nothing left to revoke
+	// through this tool, so teardown must not fail on it.
+	identities, err := i.driverIdentities(ctx, false)
 	if err != nil {
 		return err
-	}
-	node, nodeFound, err := i.optionalIdentity(ctx, "node-aws-efs-cloud-credentials")
-	if err != nil {
-		return err
-	}
-	identities := map[string]iamIdentity{"controller": controller}
-	if nodeFound {
-		identities["node"] = node
 	}
 	// Cleanup must be idempotent: a role or user may never have received a
 	// policy, for example when a previous create run failed part way through.
@@ -398,8 +443,11 @@ func (i *s3FilesInfra) revokePermissions(ctx context.Context) error {
 
 // deleteRole removes the service role and its inline policy if the role exists.
 func (i *s3FilesInfra) deleteRole(ctx context.Context) error {
-	if _, err := i.iam.GetRole(ctx, &iam.GetRoleInput{RoleName: aws.String(i.roleName())}); isNotFound(err) {
-		return nil
+	if _, err := i.iam.GetRole(ctx, &iam.GetRoleInput{RoleName: aws.String(i.roleName())}); err != nil {
+		if isNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("get role %s: %w", i.roleName(), err)
 	}
 	if _, err := i.iam.DeleteRolePolicy(ctx, &iam.DeleteRolePolicyInput{RoleName: aws.String(i.roleName()), PolicyName: aws.String(serviceBucketPolicyName)}); err != nil && !isNotFound(err) {
 		return err
