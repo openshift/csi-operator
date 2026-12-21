@@ -247,6 +247,12 @@ func (i *s3FilesInfra) createBucket(ctx context.Context) error {
 		if _, err := i.s3.CreateBucket(ctx, input); err != nil {
 			return fmt.Errorf("create bucket %s: %w", i.bucketName(), err)
 		}
+		// Tag the bucket as owned, like the other resources the tool creates.
+		// Tagging replaces the whole tag set, so it must not run on a reused
+		// bucket that may carry someone else's tags.
+		if _, err := i.s3.PutBucketTagging(ctx, &s3.PutBucketTaggingInput{Bucket: aws.String(i.bucketName()), Tagging: &s3types.Tagging{TagSet: []s3types.Tag{{Key: aws.String(fmt.Sprintf(clusterTagFormat, i.infraName)), Value: aws.String("owned")}}}}); err != nil {
+			return fmt.Errorf("tag bucket %s: %w", i.bucketName(), err)
+		}
 	} else {
 		i.logf("reusing existing bucket %q", i.bucketName())
 	}

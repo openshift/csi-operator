@@ -197,18 +197,27 @@ func TestCheckTopology(t *testing.T) {
 
 // TestEFSCreateMountTargetsIgnoresDeletingTargets verifies that a mount target
 // that is being deleted does not count as serving its subnet, while an
-// available one does; the scripted server fails on unexpected requests.
+// available one does, and that a target still being deleted is awaited
+// before its subnet gets a new one; the scripted server fails on unexpected
+// requests.
 func TestEFSCreateMountTargetsIgnoresDeletingTargets(t *testing.T) {
 	for _, test := range []struct {
 		name  string
 		state string
 		want  bool
 	}{
-		{name: "deleting target is replaced", state: "deleting", want: true},
+		{name: "deleting target is awaited and replaced", state: "deleting", want: true},
+		{name: "deleted target is replaced", state: "deleted", want: true},
 		{name: "available target is reused", state: "available", want: false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			responses := []reviewResponse{{operation: "GET /2015-02-01/mount-targets", status: 200, body: `{"MountTargets":[{"MountTargetId":"fsmt-1","SubnetId":"subnet-a","FileSystemId":"fs-1","LifeCycleState":"` + test.state + `"}]}`}}
+			if test.state == "deleting" {
+				// The wait for the deleting target must finish within its
+				// first poll; the available target beside it is not tracked
+				// and must not keep the wait polling.
+				responses = append(responses, reviewResponse{operation: "GET /2015-02-01/mount-targets", status: 200, body: `{"MountTargets":[{"MountTargetId":"fsmt-1","SubnetId":"subnet-a","FileSystemId":"fs-1","LifeCycleState":"deleted"},{"MountTargetId":"fsmt-3","SubnetId":"subnet-b","FileSystemId":"fs-1","LifeCycleState":"available"}]}`})
+			}
 			if test.want {
 				responses = append(responses, reviewResponse{operation: "POST /2015-02-01/mount-targets", status: 200, body: `{"MountTargetId":"fsmt-2"}`})
 			}

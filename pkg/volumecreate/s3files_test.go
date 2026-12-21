@@ -245,6 +245,74 @@ func TestDriverIdentities(t *testing.T) {
 	}
 }
 
+// TestWaitForMountTargetsDeletedCountsDeletedAsGone verifies that a mount
+// target still listed with a deleted status counts as gone; the scripted
+// server fails on any further request, so the wait must finish within its
+// first poll. A deleting target, by contrast, must keep the wait polling.
+func TestWaitForMountTargetsDeletedCountsDeletedAsGone(t *testing.T) {
+	c := &s3FilesCreator{s3FilesInfra: s3FilesInfraWith(t, reviewResponse{
+		operation: "GET /mount-targets",
+		status:    200,
+		body:      `{"mountTargets":[{"mountTargetId":"mt-1","status":"deleted"}]}`,
+	})}
+	if err := c.waitForMountTargetsDeleted(context.Background(), "fs-1"); err != nil {
+		t.Fatalf("waitForMountTargetsDeleted() = %v, want the deleted target counted as gone", err)
+	}
+}
+
+// TestS3FilesCreateMountTargetsIgnoresGoingAwayTargets verifies that a mount
+// target in the deleting or deleted state does not count as serving its
+// subnet, while an available one does, and that a target still being deleted
+// is awaited before its subnet gets a new one.
+func TestS3FilesCreateMountTargetsIgnoresGoingAwayTargets(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		state string
+	}{
+		{name: "deleting target is awaited and replaced", state: "deleting"},
+		{name: "deleted target is replaced", state: "deleted"},
+		{name: "available target is reused", state: "available"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			// createMountTargets ends by waiting for one available target.
+			available := reviewResponse{operation: "GET /mount-targets", status: 200, body: `{"mountTargets":[{"mountTargetId":"mt-2","subnetId":"subnet-a","status":"available"}]}`}
+			responses := []reviewResponse{{operation: "GET /mount-targets", status: 200, body: `{"mountTargets":[{"mountTargetId":"mt-1","subnetId":"subnet-a","status":"` + test.state + `"}]}`}}
+			if test.state == "deleting" {
+				// The wait for the deleting target must finish within its
+				// first poll; the available target beside it is not tracked
+				// and must not keep the wait polling.
+				responses = append(responses, reviewResponse{operation: "GET /mount-targets", status: 200, body: `{"mountTargets":[{"mountTargetId":"mt-1","subnetId":"subnet-a","status":"deleted"},{"mountTargetId":"mt-3","subnetId":"subnet-b","status":"available"}]}`})
+			}
+			if test.state != "available" {
+				responses = append(responses, reviewResponse{operation: "PUT /mount-targets", status: 200, body: `{"mountTargetId":"mt-2"}`})
+			}
+			responses = append(responses, available)
+			c := &s3FilesCreator{s3FilesInfra: s3FilesInfraWith(t, responses...)}
+			if err := c.createMountTargets(context.Background(), "fs-1", "sg-1", []string{"subnet-a"}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// TestS3FilesDeleteFileSystemToleratesGoneFileSystem verifies that deleting
+// a file system that a concurrent run already removed is not an error: the
+// delete call's not-found result is skipped and the wait below completes on
+// the same response.
+func TestS3FilesDeleteFileSystemToleratesGoneFileSystem(t *testing.T) {
+	notFound := `{"__type":"ResourceNotFoundException","message":"not found"}`
+	c := &s3FilesCreator{s3FilesInfra: s3FilesInfraWith(t,
+		reviewResponse{operation: "GET /access-points", status: 200, body: `{"accessPoints":[]}`},
+		reviewResponse{operation: "GET /mount-targets", status: 200, body: `{"mountTargets":[]}`},
+		reviewResponse{operation: "GET /mount-targets", status: 200, body: `{"mountTargets":[]}`},
+		reviewResponse{operation: "DELETE /file-systems/fs-1", status: 404, body: notFound},
+		reviewResponse{operation: "GET /file-systems/fs-1", status: 404, body: notFound},
+	)}
+	if err := c.deleteFileSystem(context.Background(), "fs-1"); err != nil {
+		t.Fatalf("deleteFileSystem() = %v, want the gone file system tolerated", err)
+	}
+}
+
 // TestGrantClusterAccessSkipped verifies that skipPermissions performs no API
 // calls at all: the review server fails on any request.
 func TestGrantClusterAccessSkipped(t *testing.T) {

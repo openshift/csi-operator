@@ -230,13 +230,26 @@ func (c *efsCreator) createMountTargets(ctx context.Context, fsID, groupID strin
 		return fmt.Errorf("error describing mount targets: %w", err)
 	}
 	seen := sets.New[string]()
+	var deleting []string
 	for _, target := range result.MountTargets {
 		// A target that is being deleted does not serve its subnet; counting
 		// it would skip creation and still report success.
-		if target.LifeCycleState == efstypes.LifeCycleStateDeleting || target.LifeCycleState == efstypes.LifeCycleStateDeleted {
+		if target.LifeCycleState == efstypes.LifeCycleStateDeleting {
+			deleting = append(deleting, aws.ToString(target.MountTargetId))
+			continue
+		}
+		if target.LifeCycleState == efstypes.LifeCycleStateDeleted {
 			continue
 		}
 		seen.Insert(aws.ToString(target.SubnetId))
+	}
+	// A zone holds one mount target, and the slot stays taken while the old
+	// target is being deleted. Wait for those deletions to finish before
+	// creating the replacements below.
+	if len(deleting) > 0 {
+		if err := c.waitForMountTargetsDeleted(ctx, fsID, deleting...); err != nil {
+			return err
+		}
 	}
 	for _, subnet := range subnets {
 		if seen.Has(subnet) {
@@ -338,7 +351,7 @@ func (c *efsCreator) deleteFileSystem(ctx context.Context, fsID string) error {
 		return err
 	}
 	for _, point := range points {
-		if _, err := c.efs.DeleteAccessPoint(ctx, &awsefs.DeleteAccessPointInput{AccessPointId: point.AccessPointId}); skipNotFound(err) != nil {
+		if _, err := c.efs.DeleteAccessPoint(ctx, &awsefs.DeleteAccessPointInput{AccessPointId: point.AccessPointId}); err != nil && !isNotFound(err) {
 			return err
 		}
 	}
@@ -347,7 +360,7 @@ func (c *efsCreator) deleteFileSystem(ctx context.Context, fsID string) error {
 		return err
 	}
 	for _, target := range targets {
-		if _, err := c.efs.DeleteMountTarget(ctx, &awsefs.DeleteMountTargetInput{MountTargetId: target.MountTargetId}); skipNotFound(err) != nil {
+		if _, err := c.efs.DeleteMountTarget(ctx, &awsefs.DeleteMountTargetInput{MountTargetId: target.MountTargetId}); err != nil && !isNotFound(err) {
 			return err
 		}
 	}
@@ -372,9 +385,11 @@ func (c *efsCreator) deleteFileSystem(ctx context.Context, fsID string) error {
 	})
 }
 
-// waitForMountTargetsDeleted waits until no mount targets of the file system
-// remain or all of them reach the deleted state.
-func (c *efsCreator) waitForMountTargetsDeleted(ctx context.Context, fsID string) error {
+// waitForMountTargetsDeleted waits until the given mount targets are deleted,
+// or all of the file system's targets when none are given. A target counts
+// as deleted once it is gone from the listing or reports the deleted state.
+func (c *efsCreator) waitForMountTargetsDeleted(ctx context.Context, fsID string, ids ...string) error {
+	tracked := sets.New(ids...)
 	c.logf("waiting for mount targets of file system %q to be deleted", fsID)
 	return pollUntil(ctx, "waiting for mount targets of EFS file system "+fsID+" to be deleted", func(ctx context.Context) (bool, error) {
 		targets, err := c.listMountTargets(ctx, fsID)
@@ -382,6 +397,10 @@ func (c *efsCreator) waitForMountTargetsDeleted(ctx context.Context, fsID string
 			return false, err
 		}
 		for _, target := range targets {
+			if tracked.Len() > 0 && !tracked.Has(aws.ToString(target.MountTargetId)) {
+				// Not one of the targets whose deletion we are waiting for.
+				continue
+			}
 			if target.LifeCycleState != efstypes.LifeCycleStateDeleted {
 				return false, nil
 			}

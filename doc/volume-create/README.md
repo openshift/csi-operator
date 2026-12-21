@@ -208,9 +208,10 @@ Ownership is established differently per resource:
 * The file systems and security groups carry the tag `kubernetes.io/cluster/<infra>: owned`.
   Status, list and delete act only on resources with that tag and the volume's name; a security
   group of the same name without the tag is neither reused nor deleted.
-* The shared S3 bucket and the helper IAM role are **not** tagged. They are found by their
-  deterministic names, so do not use a cluster whose infrastructure name makes them collide with
-  an unrelated bucket or role: the last `s3 delete` empties the bucket it finds.
+* The shared S3 bucket is tagged when the tool creates it; the helper IAM role is not. Both
+  are found by their deterministic names, so do not use a cluster whose infrastructure name
+  makes them collide with an unrelated bucket or role: the last `s3 delete` empties the bucket
+  it finds.
 
 Unless `--force` is passed, `delete` refuses to run while PersistentVolumes or
 PersistentVolumeClaims still use the volume. The check is a snapshot, so a volume must not be

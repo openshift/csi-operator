@@ -419,8 +419,26 @@ func (c *s3FilesCreator) createMountTargets(ctx context.Context, fsID, groupID s
 		return err
 	}
 	seen := sets.New[string]()
+	var deleting []string
 	for _, target := range existing {
+		// A target that is going away does not serve its subnet; counting it
+		// would skip creation and leave the volume without an endpoint there.
+		if target.Status == s3filestypes.LifeCycleStateDeleting {
+			deleting = append(deleting, aws.ToString(target.MountTargetId))
+			continue
+		}
+		if target.Status == s3filestypes.LifeCycleStateDeleted {
+			continue
+		}
 		seen.Insert(aws.ToString(target.SubnetId))
+	}
+	// A zone holds one mount target, and the slot stays taken while the old
+	// target is being deleted. Wait for those deletions to finish before
+	// creating the replacements below.
+	if len(deleting) > 0 {
+		if err := c.waitForMountTargetsDeleted(ctx, fsID, deleting...); err != nil {
+			return err
+		}
 	}
 	for _, subnet := range subnets {
 		if seen.Has(subnet) {
@@ -476,7 +494,7 @@ func (c *s3FilesCreator) deleteFileSystem(ctx context.Context, fsID string) erro
 		return err
 	}
 	for _, point := range accessPoints {
-		if _, err := c.s3files.DeleteAccessPoint(ctx, &s3files.DeleteAccessPointInput{AccessPointId: point.AccessPointId}); skipNotFound(err) != nil {
+		if _, err := c.s3files.DeleteAccessPoint(ctx, &s3files.DeleteAccessPointInput{AccessPointId: point.AccessPointId}); err != nil && !isNotFound(err) {
 			return err
 		}
 	}
@@ -485,7 +503,7 @@ func (c *s3FilesCreator) deleteFileSystem(ctx context.Context, fsID string) erro
 		return err
 	}
 	for _, target := range targets {
-		if _, err := c.s3files.DeleteMountTarget(ctx, &s3files.DeleteMountTargetInput{MountTargetId: target.MountTargetId}); skipNotFound(err) != nil {
+		if _, err := c.s3files.DeleteMountTarget(ctx, &s3files.DeleteMountTargetInput{MountTargetId: target.MountTargetId}); err != nil && !isNotFound(err) {
 			return err
 		}
 	}
@@ -494,7 +512,7 @@ func (c *s3FilesCreator) deleteFileSystem(ctx context.Context, fsID string) erro
 	if err := c.waitForMountTargetsDeleted(ctx, fsID); err != nil {
 		return err
 	}
-	if _, err := c.s3files.DeleteFileSystem(ctx, &s3files.DeleteFileSystemInput{FileSystemId: aws.String(fsID), ForceDelete: aws.Bool(true)}); err != nil {
+	if _, err := c.s3files.DeleteFileSystem(ctx, &s3files.DeleteFileSystemInput{FileSystemId: aws.String(fsID), ForceDelete: aws.Bool(true)}); err != nil && !isNotFound(err) {
 		return err
 	}
 	c.logf("waiting for file system %q to be deleted", fsID)
@@ -510,15 +528,31 @@ func (c *s3FilesCreator) deleteFileSystem(ctx context.Context, fsID string) erro
 	})
 }
 
-// waitForMountTargetsDeleted waits until no endpoints remain for the file system.
-func (c *s3FilesCreator) waitForMountTargetsDeleted(ctx context.Context, fsID string) error {
+// waitForMountTargetsDeleted waits until the given mount targets are deleted,
+// or all of the file system's targets when none are given. A target counts
+// as deleted once it is gone from the listing or reports the deleted state,
+// which the service can report for a target whose deletion already
+// completed. A target in the deleting state does not count: deleting the
+// file system, or creating a replacement target in the zone it still
+// occupies, would only fail transiently.
+func (c *s3FilesCreator) waitForMountTargetsDeleted(ctx context.Context, fsID string, ids ...string) error {
+	tracked := sets.New(ids...)
 	c.logf("waiting for mount targets of file system %q to be deleted", fsID)
 	return pollUntil(ctx, "waiting for mount targets of S3 Files file system "+fsID+" to be deleted", func(ctx context.Context) (bool, error) {
 		targets, err := c.listMountTargets(ctx, fsID)
 		if err != nil {
 			return false, err
 		}
-		return len(targets) == 0, nil
+		for _, target := range targets {
+			if tracked.Len() > 0 && !tracked.Has(aws.ToString(target.MountTargetId)) {
+				// Not one of the targets whose deletion we are waiting for.
+				continue
+			}
+			if target.Status != s3filestypes.LifeCycleStateDeleted {
+				return false, nil
+			}
+		}
+		return true, nil
 	})
 }
 

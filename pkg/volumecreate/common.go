@@ -341,7 +341,8 @@ func (id iamIdentity) deleteInlinePolicy(ctx context.Context, client *iam.Client
 	return skipNotFound(err)
 }
 
-// skipNotFound clears absence errors from idempotent deletions.
+// skipNotFound clears absence errors so an idempotent deletion can return
+// its result directly; in conditions write err != nil && !isNotFound(err).
 func skipNotFound(err error) error {
 	if isNotFound(err) {
 		return nil
@@ -612,7 +613,7 @@ func deleteOwnedSecurityGroups(ctx context.Context, client *ec2.Client, name, ow
 		return err
 	}
 	for _, group := range groups {
-		if _, err := client.DeleteSecurityGroup(ctx, &ec2.DeleteSecurityGroupInput{GroupId: group.GroupId}); skipNotFound(err) != nil {
+		if _, err := client.DeleteSecurityGroup(ctx, &ec2.DeleteSecurityGroupInput{GroupId: group.GroupId}); err != nil && !isNotFound(err) {
 			return err
 		}
 	}
