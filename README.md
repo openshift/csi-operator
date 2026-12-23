@@ -15,6 +15,13 @@ Lifecycle Manager (OLM).
 * openstack-manila-csi-driver-operator
 * smb-csi-driver-operator
 
+## CSI test volume helper
+
+`cmd/volume-create` is a CLI that provisions AWS EFS and S3 Files test
+volumes (including parallel named volumes per cluster) and generates the
+StorageClass and test manifests consumed by CSI driver e2e tests. See [its
+README](doc/volume-create/README.md).
+
 ## Automatic generation of CSI driver assets
 
 As part of the repository, there is generator of CSI driver YAML files in
@@ -83,4 +90,4 @@ This updates the package versions in `config/aws-efs/manifests/aws-efs-csi-drive
 
 ## Migrating an existing operator
 
-If you are looking to migrate an existing CSI Driver operator to the combined `csi-operator` operator, refer to [the docs](docs/migrating-operators.md)
+If you are looking to migrate an existing CSI Driver operator to the combined `csi-operator` operator, refer to [the docs](doc/migrating-operators.md)
